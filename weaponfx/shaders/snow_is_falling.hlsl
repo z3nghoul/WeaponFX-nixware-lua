@@ -11,12 +11,12 @@
 //   param0.x   time speed (default 1.0)
 //   param0.y   snow layers, 1..66 (default 16.0)
 //   param0.w   ice glints 0..1: tiny sparkles that flash as the weapon turns, e.g. on inspect (default 0.5)
-//   param0.z   snow scale on the weapon UV: flake size is smaller the bigger this is (default 2.5)
+//   param0.z   snow scale 0.1..10 on the weapon UV: flake size is smaller the bigger this is (default 2.5)
 //   param1.x   fog blur radius per focus unit, px (default 2.4)
 //   param1.y   condensation / frost opacity 0..1 (default 0.55)
 //   param2.x   snow brightness (default 1.0)
 //   param2.y   blizzard 0..1: 0 the light snow, 1 the original's blizzard settings (default 0.0)
-//   param2.z   environment reflection strength (default 0.5; <0 = off)
+//   param2.z   environment reflection strength (default 0.5; 0 = off)
 //   param2.w   snowdrifts 0..1: snow piles up along ledges and creases, where the surface bends (default 0.6)
 //   param3.w   snow cap 0..1: snow settles on the upward-facing parts of the glass (default 0.5)
 //   param3.xyz glass tint colour: the fog, reflections and highlights take this colour (default 0.84 0.91 0.98)
@@ -97,18 +97,18 @@ float3 SampleFoggyBg(PSIn i, float2 offsetPx, float blurPx) {
 
 //===========================================================================
 float4 main(PSIn i) : SV_Target {
-    float tSpeed   = g_fxParam[0].x > 0.0 ? g_fxParam[0].x : 1.0;
-    int layers     = (int)clamp(g_fxParam[0].y > 0.0 ? g_fxParam[0].y : 16.0, 1.0, 66.0);
-    float snowSc   = g_fxParam[0].z > 0.0 ? g_fxParam[0].z : 2.5;
-    float glintK   = g_fxParam[0].w > 0.0 ? saturate(g_fxParam[0].w) : 0.5;
-    float blurMul  = g_fxParam[1].x > 0.0 ? g_fxParam[1].x : 2.4;
-    float frostK   = g_fxParam[1].y > 0.0 ? saturate(g_fxParam[1].y) : 0.55;
-    float snowGain = g_fxParam[2].x > 0.0 ? g_fxParam[2].x : 1.0;
+    float tSpeed   = g_fxParam[0].x;
+    int layers     = (int)clamp(g_fxParam[0].y, 1.0, 66.0);
+    float snowSc   = max(g_fxParam[0].z, 0.1);
+    float glintK   = saturate(g_fxParam[0].w);
+    float blurMul  = g_fxParam[1].x;
+    float frostK   = saturate(g_fxParam[1].y);
+    float snowGain = g_fxParam[2].x;
     float blizzard   = saturate(g_fxParam[2].y);
     float3 tint    = dot(g_fxParam[3].xyz, 1.0) > 0.0 ? saturate(g_fxParam[3].xyz) : float3(0.84, 0.91, 0.98);
-    float driftK   = g_fxParam[2].w > 0.0 ? saturate(g_fxParam[2].w) : 0.6;
-    float capK     = g_fxParam[3].w > 0.0 ? saturate(g_fxParam[3].w) : 0.5;
-    float reflK    = g_fxParam[2].z == 0.0 ? 0.5 : max(g_fxParam[2].z, 0.0);
+    float driftK   = saturate(g_fxParam[2].w);
+    float capK     = saturate(g_fxParam[3].w);
+    float reflK    = max(g_fxParam[2].z, 0.0);
 
     float T = Time() * tSpeed;
 

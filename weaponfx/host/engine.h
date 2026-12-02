@@ -22,6 +22,7 @@
 // and Handle() from its own hook instead.
 
 #include <cstddef>
+#include <cstdint>
 
 namespace Wfx {
 namespace Engine {
@@ -47,10 +48,21 @@ bool Wanted();
 // The entity indices of what the local player owns (weapons and grenades on its body).
 // Their items in the world view are the attachments target's. Empty list: none. Any thread.
 void SetAttachments(const unsigned* indices, int n);
+bool HasAttachments();
+// 1: the viewmodel and the weapon in it are the local player's; 0: someone else's viewmodel
+// (spectating) - left alone; 2: own viewmodel, but the weapon was first owned by someone else -
+// the weapon and its charm left alone.
+void SetViewmodelOwner(int own);
 
 // `target` is a WeaponFx::Target.
 void SetMode(int target, Mode m);
 Mode GetMode(int target);
+
+// Built-in chams on `target` (the charm, the attachments): its items drawn by the engine with a
+// chams material (Material::Chams) and tinted `rgba` (0xAABBGGRR); preset 0 keeps the item's
+// own material and only tints it. -1: off. The target's own Mode stays Off meanwhile.
+void SetChams(int target, int preset, uint32_t rgba);
+int Chams(int target, uint32_t* rgba);
 
 // The model in hands as of the last viewmodel pass, per target: the weapon
 // ("weapons/models/awp/weapon_snip_awp.vmdl"), the gloves
@@ -62,6 +74,8 @@ inline void WeaponModel(char* out, unsigned cap, unsigned* serial) { Model(0, ou
 // For the status line.
 void Stats(unsigned* calls, unsigned* weaponItems, unsigned* stripped, unsigned* noRoom);
 unsigned GloveItems();
+// Changes whenever `target`'s model does: the weapon, the gloves, the agent's arms (hands, sleeves).
+unsigned SkinSerial(int target);
 
 } // namespace Engine
 } // namespace Wfx

@@ -151,7 +151,11 @@ void Log(const char* fmt, ...) {
     if (!DataDir()[0]) return;
     char path[kPathBytes];
     wchar_t wpath[MAX_PATH];
+    #ifdef WFX_BETA
+    DataPath("weaponfx_beta.log", path, sizeof(path));
+#else
     DataPath("weaponfx.log", path, sizeof(path));
+#endif
     if (!Widen(path, wpath, MAX_PATH)) return;
     AcquireSRWLockExclusive(&g_LogLock);
     FILE* f = nullptr;

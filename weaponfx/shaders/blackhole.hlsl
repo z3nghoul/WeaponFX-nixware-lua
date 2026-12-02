@@ -7,20 +7,20 @@
 // camera, so it stays inside the weapon); during the inspect animation the
 // weapon moves away from it. Put it where your weapon is:
 //   param0.xy  centre, fraction of the screen (default 0.66 0.74)
-//   param0.z   horizon radius, fraction of the screen height (default 0.02)
+//   param0.z   horizon radius 0.001..0.1, fraction of the screen height (default 0.02)
 //   param0.w   lensing: Einstein radius in horizon radii (default 2.6)
-//   param1.x   disk brightness (default 1; negative = no disk)
+//   param1.x   disk brightness (default 1; 0 = no disk)
 //   param1.y   disk tilt: 0 edge-on .. 1 face-on (default 0.25)
 //   param1.z   spin speed (default 1)
 #include "weaponfx.hlsli"
 
 float4 main(PSIn i) : SV_Target {
-    float2 c01  = g_fxParam[0].x > 0.0 ? g_fxParam[0].xy : float2(0.66, 0.74);
-    float rh01  = g_fxParam[0].z > 0.0 ? g_fxParam[0].z : 0.02;
-    float ein   = g_fxParam[0].w > 0.0 ? g_fxParam[0].w : 2.6;
-    float diskK = g_fxParam[1].x == 0.0 ? 1.0 : max(g_fxParam[1].x, 0.0);
-    float tilt  = g_fxParam[1].y > 0.0 ? saturate(g_fxParam[1].y) : 0.25;
-    float spin  = g_fxParam[1].z > 0.0 ? g_fxParam[1].z : 1.0;
+    float2 c01  = g_fxParam[0].xy;
+    float rh01  = max(g_fxParam[0].z, 0.001);   // the horizon divides below
+    float ein   = max(g_fxParam[0].w, 0.0);
+    float diskK = max(g_fxParam[1].x, 0.0);
+    float tilt  = saturate(g_fxParam[1].y);
+    float spin  = g_fxParam[1].z;
 
     float2 centre = c01 * g_fxScreen.xy;
     float rh = rh01 * g_fxScreen.y;          // horizon, pixels

@@ -3,13 +3,13 @@
 // Based on Heartfelt by Martijn Steinrucken (BigWings) 2017.
 //   param0.x   rain speed (default 1.0)
 //   param0.y   rain amount 0..1 (default 0.80; <0 = animated sine cycle)
-//   param0.z   drop scale on weapon UV (default 3.0)
+//   param0.z   drop scale on weapon UV 0.1..12 (default 3.0)
 //   param0.w   fog blur radius per focus unit, px (default 2.4)
 //   param1.x   3D refraction strength in pixels (default 75.0)
 //   param1.y   3D drop bump / dome height (default 24.0)
-//   param1.z   environment reflection strength (default 0.65; <0 = off)
+//   param1.z   environment reflection strength (default 0.65; 0 = off)
 //   param1.w   frost / condensation opacity 0..1 (default 0.55)
-//   param2.x   lightning flash strength (default 1.0; <0 = off)
+//   param2.x   lightning flash strength (default 1.0; 0 = off)
 //   param3.xyz glass tint colour: the fog, reflections and highlights take this colour (default 0.84 0.91 0.98)
 #include "weaponfx.hlsli"
 
@@ -160,20 +160,20 @@ float3 SampleFoggyBg(PSIn i, float2 offsetPx, float blurPx) {
 }
 
 float4 main(PSIn i) : SV_Target {
-    float speed     = g_fxParam[0].x > 0.0 ? g_fxParam[0].x : 1.0;
+    float speed     = g_fxParam[0].x;
     float rainCfg   = g_fxParam[0].y;
-    float scale     = g_fxParam[0].z > 0.0 ? g_fxParam[0].z : 3.0;
-    float blurMul   = g_fxParam[0].w > 0.0 ? g_fxParam[0].w : 2.4;
-    float refractPx = g_fxParam[1].x > 0.0 ? g_fxParam[1].x : 75.0;
-    float bump      = g_fxParam[1].y > 0.0 ? g_fxParam[1].y : 24.0;
-    float reflK     = g_fxParam[1].z == 0.0 ? 0.65 : max(g_fxParam[1].z, 0.0);
-    float frostK    = g_fxParam[1].w > 0.0 ? saturate(g_fxParam[1].w) : 0.55;
+    float scale     = max(g_fxParam[0].z, 0.1);
+    float blurMul   = g_fxParam[0].w;
+    float refractPx = g_fxParam[1].x;
+    float bump      = g_fxParam[1].y;
+    float reflK     = max(g_fxParam[1].z, 0.0);
+    float frostK    = saturate(g_fxParam[1].w);
     float3 tint     = dot(g_fxParam[3].xyz, 1.0) > 0.0 ? saturate(g_fxParam[3].xyz) : float3(0.84, 0.91, 0.98);
-    float lightK    = g_fxParam[2].x == 0.0 ? 1.0 : max(g_fxParam[2].x, 0.0);
+    float lightK    = max(g_fxParam[2].x, 0.0);
 
     float T = Time() * speed;
     float t = T * 0.2;
-    float rainAmount = rainCfg > 0.0 ? saturate(rainCfg) : (rainCfg < 0.0 ? sin(T * 0.05) * 0.3 + 0.7 : 0.80);
+    float rainAmount = rainCfg < 0.0 ? sin(T * 0.05) * 0.3 + 0.7 : saturate(rainCfg);
 
     float staticDrops = S(-0.5, 1.0, rainAmount) * 2.0;
     float layer1 = S(0.25, 0.75, rainAmount);

@@ -43,6 +43,7 @@ const char* const kMarkerTexture[kTargets] = {
     "materials/dev/reflectivity_50b_color_tga_a4535897.vtex", // the hands
     "materials/dev/reflectivity_90_color_tga_e6243a0e.vtex",  // the sleeves
     "materials/dev/black_grid_8_color_tga_dd8b6813.vtex",     // the attachments (paired with gray_grid_8 in g_tColor2)
+    "materials/dev/reflectivity_50b_color_tga_a4535897.vtex", // the charm (paired with reflectivity_90 in g_tColor2)
 };
 const char* const kMarkerTexture2[kTargets] = {
     "materials/dev/black_grid_8_color_tga_dd8b6813.vtex",     // the weapon
@@ -50,6 +51,7 @@ const char* const kMarkerTexture2[kTargets] = {
     "materials/dev/reflectivity_50b_color_tga_a4535897.vtex", // the hands
     "materials/dev/reflectivity_90_color_tga_e6243a0e.vtex",  // the sleeves
     "materials/dev/gray_grid_8_color_tga_2bcb1c0a.vtex",      // the attachments
+    "materials/dev/reflectivity_90_color_tga_e6243a0e.vtex",  // the charm
 };
 constexpr ULONGLONG kLoadWaitMs = 500;   // the request is not blocking; give it a moment
 constexpr char kMarkerParam[] = "g_tColor";
@@ -235,6 +237,348 @@ void* Marker(int target) {
 
 void* MarkerIfReady(int target) {
     return target >= 0 && target < kTargets ? g_Marker[target].load(std::memory_order_acquire) : nullptr;
+}
+
+// --- built-in chams ------------------------------------------------------------
+// Matched against the cheat menu's own chams (2026-11-26): their materials were read off the
+// viewmodel's item list (shader, parameters, textures) and are rebuilt here with the same
+// values, so the engine draws them the same way with the same lighting. The colour is the
+// item's tint, as theirs; only tools_wireframe ignores it and takes the colour in the material.
+namespace {
+
+constexpr char kKv3Head[] =
+    "<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} "
+    "format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->\n";
+constexpr char kTexWhite[] = "materials/dev/primary_white_color_tga_21186c76.vtex";
+const char* const kChamsTextures[] = {
+    kTexWhite,
+    "materials/default/default_normal_tga_7652cb.vtex",
+    "materials/default/default_normal_tga_b3f4ec4c.vtex",
+    "materials/default/default_normal_tga_1b833b2a.vtex",
+    "materials/default/default_ao_tga_79a2e0d0.vtex",
+    "materials/default/default_metal_tga_8fbc2820.vtex",
+};
+constexpr int kPresets = 8;   // 0 Default (no material) .. 7 Wireframe
+const char* const kChamsBody[kPresets] = {
+    nullptr,
+    // 1 Solid: generic, lit, the roughness read from a normal map (as theirs).
+    "\tshader = \"generic.vfx\"\n"
+    "\tg_tColor = resource:\"materials/dev/primary_white_color_tga_21186c76.vtex\"\n"
+    "\tg_tNormal = resource:\"materials/default/default_normal_tga_7652cb.vtex\"\n"
+    "\tg_tRoughness = resource:\"materials/default/default_normal_tga_b3f4ec4c.vtex\"\n"
+    "\tF_RENDER_BACKFACES = 1\n"
+    "\tg_vColorTint = [1.0, 1.0, 1.0, 1.0]\n",
+    // 2 Flat: unlit.
+    "\tshader = \"csgo_unlitgeneric.vfx\"\n"
+    "\tg_tColor = resource:\"materials/dev/primary_white_color_tga_21186c76.vtex\"\n"
+    "\tF_RENDER_BACKFACES = 1\n"
+    "\tg_vColorTint = [1.0, 1.0, 1.0, 1.0]\n",
+    // 3 Bloom: a solid colour nine times over, for the game's bloom.
+    "\tshader = \"solidcolor.vfx\"\n"
+    "\tF_DISABLE_STENCIL_WRITE = 1\n"
+    "\tg_vColorTint = [9.0, 9.0, 9.0, 9.0]\n",
+    // 4 Latex: csgo_complex, not metal.
+    "\tshader = \"csgo_complex.vfx\"\n"
+    "\tF_TRANSLUCENT = 0\n"
+    "\tg_vColorTint = [1.0, 1.0, 1.0, 1.0]\n"
+    "\tg_bFogEnabled = 0\n"
+    "\tg_flMetalness = 0.0\n"
+    "\tg_tMetalness = resource:\"materials/default/default_metal_tga_8fbc2820.vtex\"\n"
+    "\tg_tColor = resource:\"materials/dev/primary_white_color_tga_21186c76.vtex\"\n"
+    "\tg_tAmbientOcclusion = resource:\"materials/default/default_ao_tga_79a2e0d0.vtex\"\n"
+    "\tg_tNormal = resource:\"materials/default/default_normal_tga_1b833b2a.vtex\"\n",
+    // 5 Glow: csgo_effects, additive, a fresnel rim.
+    "\tshader = \"csgo_effects.vfx\"\n"
+    "\tF_DISABLE_Z_BUFFERING = 0\n"
+    "\tF_RENDER_BACKFACES = 0\n"
+    "\tF_ADDITIVE_BLEND = 1\n"
+    "\tg_tColor = resource:\"materials/dev/primary_white_color_tga_21186c76.vtex\"\n"
+    "\tg_flColorBoost = 2.0\n"
+    "\tg_flOpacityScale = 1.0\n"
+    "\tg_vColorTint = [1.0, 1.0, 1.0, 0.0]\n"
+    "\tg_vFlatOverlayColor = [1.0, 1.0, 1.0, 0.0]\n"
+    "\tg_flFresnelMin = 1.0\n"
+    "\tg_flFresnelMax = 0.0\n"
+    "\tg_flFresnelExponent = 0.2\n"
+    "\tg_flFresnelFalloff = 1.0\n"
+    "\tg_tMask1 = resource:\"materials/dev/primary_white_color_tga_21186c76.vtex\"\n"
+    "\tg_tMask2 = resource:\"materials/dev/primary_white_color_tga_21186c76.vtex\"\n"
+    "\tg_tMask3 = resource:\"materials/dev/primary_white_color_tga_21186c76.vtex\"\n",
+    // 6 Metallic: csgo_complex, all metal.
+    "\tshader = \"csgo_complex.vfx\"\n"
+    "\tF_DISABLE_Z_BUFFERING = 0\n"
+    "\tF_TRANSLUCENT = 0\n"
+    "\tg_bFogEnabled = 0\n"
+    "\tg_flMetalness = 1.0\n"
+    "\tg_vColorTint = [1.0, 1.0, 1.0, 1.0]\n"
+    "\tg_tColor = resource:\"materials/dev/primary_white_color_tga_21186c76.vtex\"\n"
+    "\tg_tAmbientOcclusion = resource:\"materials/default/default_ao_tga_79a2e0d0.vtex\"\n"
+    "\tg_tNormal = resource:\"materials/default/default_normal_tga_1b833b2a.vtex\"\n",
+    // 7 Wireframe: built per colour (kWireFmt).
+    nullptr,
+};
+// With a colour that is not opaque (alpha < 255) their chams switch materials, as read off the
+// item list at alpha 50% and 1%: Solid, Flat and Bloom all become one translucent unlit material;
+// Latex and Metallic the same csgo_complex with F_TRANSLUCENT; Glow stays as it is (the tint's
+// alpha does it); Wireframe gets F_TRANSLUCENT with the alpha in its colour; Default becomes a copy
+// of the item's own material (see MakeCopy).
+constexpr char kTransUnlit[] =
+    "\tshader = \"csgo_unlitgeneric.vfx\"\n"
+    "\tg_tColor = resource:\"materials/dev/primary_white_color_tga_21186c76.vtex\"\n"
+    "\tF_BLEND_MODE = 1\n"
+    "\tF_TRANSLUCENT = 1\n"
+    "\tF_RENDER_BACKFACES = 1\n"
+    "\tg_vColorTint = [1.0, 1.0, 1.0, 1.0]\n";
+const char* const kChamsBodyTrans[kPresets] = {
+    nullptr,
+    kTransUnlit,
+    kTransUnlit,
+    kTransUnlit,
+    "\tshader = \"csgo_complex.vfx\"\n"
+    "\tF_TRANSLUCENT = 1\n"
+    "\tg_vColorTint = [1.0, 1.0, 1.0, 1.0]\n"
+    "\tg_bFogEnabled = 0\n"
+    "\tg_flMetalness = 0.0\n"
+    "\tg_tMetalness = resource:\"materials/default/default_metal_tga_8fbc2820.vtex\"\n"
+    "\tg_tColor = resource:\"materials/dev/primary_white_color_tga_21186c76.vtex\"\n"
+    "\tg_tAmbientOcclusion = resource:\"materials/default/default_ao_tga_79a2e0d0.vtex\"\n"
+    "\tg_tNormal = resource:\"materials/default/default_normal_tga_1b833b2a.vtex\"\n",
+    nullptr,   // Glow: the opaque one
+    "\tshader = \"csgo_complex.vfx\"\n"
+    "\tF_DISABLE_Z_BUFFERING = 0\n"
+    "\tF_TRANSLUCENT = 1\n"
+    "\tg_bFogEnabled = 0\n"
+    "\tg_flMetalness = 1.0\n"
+    "\tg_vColorTint = [1.0, 1.0, 1.0, 1.0]\n"
+    "\tg_tColor = resource:\"materials/dev/primary_white_color_tga_21186c76.vtex\"\n"
+    "\tg_tAmbientOcclusion = resource:\"materials/default/default_ao_tga_79a2e0d0.vtex\"\n"
+    "\tg_tNormal = resource:\"materials/default/default_normal_tga_1b833b2a.vtex\"\n",
+    nullptr,
+};
+// Solid, Flat and Bloom share one translucent material: the slot it is kept in.
+int TransSlot(int preset) { return preset == 2 || preset == 3 ? 1 : preset; }
+
+// %s: the translucency line or nothing; %g x4: the colour, 0..1 as the menu has it (sRGB).
+constexpr char kWireFmt[] =
+    "\tshader = \"tools_wireframe.vfx\"\n"
+    "\tF_WIREFRAME = 1\n"
+    "\tF_NO_ZTEST = 0\n"
+    "\tF_NO_CULLING = 1\n"
+    "%s"
+    "\tg_LineThickness = 1.0\n"
+    "\tg_DepthBiasAmount = 0.005\n"
+    "\tg_OverrideColorFactor = 1.0\n"
+    "\tg_vOverrideColor = [%g, %g, %g, %g]\n"
+    "\tg_bIgnoreTintAlpha = 1\n"
+    "\tg_flAlphaTestReference = 0.3\n";
+
+// Default with a translucent colour: the item's own material copied onto csgo_vertexlitgeneric,
+// translucent, no specular, keeping its colour map (%s) and occlusion map (%s: the whole line).
+constexpr char kCopyFmt[] =
+    "\tshader = \"csgo_vertexlitgeneric.vfx\"\n"
+    "\tF_SPECULAR_DIRECT = 0\n"
+    "\tF_SPECULAR_INDIRECT = 0\n"
+    "\tF_TRANSLUCENT = 1\n"
+    "\tg_tColor = resource:\"%s\"\n"
+    "%s"
+    "\tg_flOpacityScale = 1.0\n"
+    "\tg_flModelTintAmount = 1.0\n"
+    "\tg_vColorTint = [1.0, 1.0, 1.0, 0.0]\n"
+    "\tg_bFogEnabled = 0\n"
+    "\tg_flAmbientOcclusionScale = 0.0\n";
+
+std::atomic<void*> g_ChamsMat[2][kPresets] = {};   // [translucent][preset]
+bool g_ChamsTried[2][kPresets] = {};
+ULONGLONG g_ChamsTexAt = 0;   // 0: the textures not requested yet
+
+// Wireframe, one per colour: a few kept, the oldest slot reused. A material is never freed (the
+// marker's rule), so a new one is made at most every kWireEveryMs while the colour is dragged.
+constexpr int kWireSlots = 8;
+struct WireSlot { std::atomic<uint32_t> rgba{0}; std::atomic<void*> mat{nullptr}; };
+WireSlot g_Wire[kWireSlots];
+int g_WireNext = 0;
+ULONGLONG g_WireLastAt = 0;
+constexpr ULONGLONG kWireEveryMs = 250;
+unsigned g_ChamsSerial = 0;
+
+// Default's copies, one per source material: asked for by the workers (src set, mat null), made by
+// the render thread. A slot is never reused once taken (materials live for the process).
+constexpr int kCopySlots = 48;
+struct CopySlot { std::atomic<void*> src{nullptr}; std::atomic<void*> mat{nullptr}; bool tried = false; };
+CopySlot g_Copy[kCopySlots];
+SRWLOCK g_CopyLock = SRWLOCK_INIT;   // claiming a free slot
+
+void* CreateFromText(const char* body, const char* what) {
+    if (!Resolve()) return nullptr;
+    char text[2048];
+    _snprintf_s(text, sizeof(text), _TRUNCATE, "%s{\n%s}\n", kKv3Head, body);
+    void* kv = LoadKv3(text);
+    if (!kv) return nullptr;
+    char name[96];
+    _snprintf_s(name, sizeof(name), _TRUNCATE, "materials/weaponfx/chams_%s_%u_%llx.vmat", what, ++g_ChamsSerial,
+                (unsigned long long)GetTickCount64());
+    void* binding = nullptr;
+    __try {
+        g_Create(nullptr, &binding, name, kv, 0, 1);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("material: CreateMaterial faulted (%s)", what);
+        return nullptr;
+    }
+    void* mat = nullptr;
+    if (!binding || !ReadPtr((uintptr_t)binding, &mat) || !mat) {
+        Log("material: CreateMaterial returned nothing (%s)", what);
+        return nullptr;
+    }
+    TakeReference(binding);
+    Log("material: chams %s = %p", name, mat);
+    return mat;
+}
+
+// The textures the chams read: asked for once, then a moment for them to arrive.
+bool ChamsTexturesReady() {
+    if (!g_ChamsTexAt) {
+        for (const char* t : kChamsTextures) RequestTexture(t);
+        g_ChamsTexAt = GetTickCount64() + kLoadWaitMs;
+        return false;
+    }
+    return GetTickCount64() >= g_ChamsTexAt;
+}
+
+void* WireIfReady(uint32_t rgba) {
+    for (WireSlot& s : g_Wire) {
+        void* m = s.mat.load(std::memory_order_acquire);
+        if (m && s.rgba.load(std::memory_order_relaxed) == rgba) return m;
+    }
+    return nullptr;
+}
+
+// A printable C string at p (guarded); "" when there is none.
+void ReadName(const void* p, char* out, size_t cap) {
+    out[0] = 0;
+    if ((uintptr_t)p < 0x10000 || (uintptr_t)p > 0x00007FFFFFFFFFFFull) return;
+    size_t i = 0;
+    for (; i + 1 < cap; ++i) {
+        if (!ReadMem((uintptr_t)p + i, out + i, 1) || !out[i]) break;
+        if ((unsigned char)out[i] < 0x20 || (unsigned char)out[i] > 0x7E) { i = 0; break; }
+    }
+    out[i] = 0;
+}
+
+// The resource name of `mat`'s texture parameter `param` (record name at kParamName, binding at
+// kParamTexBinding, binding -> +8 -> name; read off the engine 2026-11-26). False when it has none.
+bool TextureName(void* mat, const char* param, char* out, size_t cap) {
+    out[0] = 0;
+    uint32_t count = 0;
+    void* block = nullptr;
+    if (!ReadMem((uintptr_t)mat + kMatParamCount, &count, sizeof(count)) || !ReadPtr((uintptr_t)mat + kMatParamBlock, &block) ||
+        !block)
+        return false;
+    if (count > kMaxParams) count = kMaxParams;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uintptr_t rec = (uintptr_t)block + (size_t)i * kParamStride;
+        void* np = nullptr;
+        char name[48];
+        if (!ReadPtr(rec + kParamName, &np)) continue;
+        ReadName(np, name, sizeof(name));
+        if (strcmp(name, param) != 0) continue;
+        void* binding = nullptr;
+        void* info = nullptr;
+        void* str = nullptr;
+        if (!ReadPtr(rec + kParamTexBinding, &binding) || !binding || !ReadPtr((uintptr_t)binding + 8, &info) || !info ||
+            !ReadPtr((uintptr_t)info, &str))
+            return false;
+        ReadName(str, out, cap);
+        return out[0] != 0;
+    }
+    return false;
+}
+
+void* MakeCopy(void* src) {
+    char color[160], ao[160], aoLine[220] = "";
+    if (!TextureName(src, "g_tColor", color, sizeof(color))) {
+        Log("material: chams copy of %p - no colour texture to copy", src);
+        return nullptr;
+    }
+    if (TextureName(src, "g_tAmbientOcclusion", ao, sizeof(ao)))
+        _snprintf_s(aoLine, sizeof(aoLine), _TRUNCATE, "\tg_tAmbientOcclusion = resource:\"%s\"\n", ao);
+    char body[1024];
+    _snprintf_s(body, sizeof(body), _TRUNCATE, kCopyFmt, color, aoLine);
+    Log("material: chams copy of %p from %s", src, color);
+    return CreateFromText(body, "copy");
+}
+
+} // namespace
+
+void* ChamsIfReady(int preset, uint32_t rgba) {
+    if (preset <= 0 || preset >= kPresets) return nullptr;
+    if (preset == 7) return WireIfReady(rgba);
+    const bool trans = (rgba >> 24) < 255 && kChamsBodyTrans[preset];
+    return g_ChamsMat[trans][trans ? TransSlot(preset) : preset].load(std::memory_order_acquire);
+}
+
+void* Chams(int preset, uint32_t rgba) {
+    if (preset <= 0 || preset >= kPresets) return nullptr;
+    if (void* m = ChamsIfReady(preset, rgba)) return m;
+    if (!ChamsTexturesReady()) return nullptr;
+    if (preset == 7) {
+        const ULONGLONG now = GetTickCount64();
+        if (now - g_WireLastAt < kWireEveryMs) return nullptr;
+        g_WireLastAt = now;
+        char body[1024];
+        _snprintf_s(body, sizeof(body), _TRUNCATE, kWireFmt, (rgba >> 24) < 255 ? "\tF_TRANSLUCENT = 1\n" : "",
+                    (rgba & 0xFF) / 255.0, (rgba >> 8 & 0xFF) / 255.0, (rgba >> 16 & 0xFF) / 255.0,
+                    (rgba >> 24 & 0xFF) / 255.0);
+        void* m = CreateFromText(body, "wireframe");
+        if (!m) return nullptr;
+        WireSlot& s = g_Wire[g_WireNext];
+        g_WireNext = (g_WireNext + 1) % kWireSlots;
+        s.mat.store(nullptr, std::memory_order_release);   // never a new colour with the old material
+        s.rgba.store(rgba, std::memory_order_relaxed);
+        s.mat.store(m, std::memory_order_release);
+        return m;
+    }
+    const bool trans = (rgba >> 24) < 255 && kChamsBodyTrans[preset];
+    const int slot = trans ? TransSlot(preset) : preset;
+    if (g_ChamsTried[trans][slot]) return nullptr;
+    g_ChamsTried[trans][slot] = true;   // one attempt per load, as the markers
+    static const char* const kWhat[kPresets] = { "", "solid", "flat", "bloom", "latex", "glow", "metallic", "" };
+    static const char* const kWhatTrans[kPresets] = { "", "translucent", "", "", "latex_translucent", "",
+                                                      "metallic_translucent", "" };
+    void* m = CreateFromText(trans ? kChamsBodyTrans[slot] : kChamsBody[slot], trans ? kWhatTrans[slot] : kWhat[slot]);
+    if (m) g_ChamsMat[trans][slot].store(m, std::memory_order_release);
+    return m;
+}
+
+void* ChamsCopyIfReady(void* src) {
+    if (!src) return nullptr;
+    for (CopySlot& c : g_Copy)
+        if (c.src.load(std::memory_order_acquire) == src) return c.mat.load(std::memory_order_acquire);
+    return nullptr;
+}
+
+void RequestChamsCopy(void* src) {
+    if (!src) return;
+    AcquireSRWLockExclusive(&g_CopyLock);
+    bool have = false;
+    CopySlot* slot = nullptr;
+    for (CopySlot& c : g_Copy) {
+        void* s = c.src.load(std::memory_order_relaxed);
+        if (s == src) have = true;
+        if (!s && !slot) slot = &c;
+    }
+    if (!have && slot) slot->src.store(src, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_CopyLock);
+}
+
+void ServiceChamsCopies() {
+    if (!ChamsTexturesReady()) return;
+    for (CopySlot& c : g_Copy) {
+        void* src = c.src.load(std::memory_order_acquire);
+        if (!src || c.tried || c.mat.load(std::memory_order_relaxed)) continue;
+        c.tried = true;   // one attempt per source
+        if (void* m = MakeCopy(src)) c.mat.store(m, std::memory_order_release);
+        return;   // one a frame
+    }
 }
 
 namespace {

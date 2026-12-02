@@ -9,7 +9,7 @@
 // when the gun sways it lags a little, which reads as liquid in a vessel.
 //
 //   tex0       optional mask by UV, red channel: white = lava, black = glass only
-//   param0.x   lava blob size in world units (default 2.2)
+//   param0.x   lava blob size 0.05..9 in world units (default 2.2)
 //   param0.y   flow speed (default 1)
 //   param0.z   how deep the lava sits under the glass, world units (default 0.5)
 //   param0.w   glass rim: how far into the faces the clear edge reaches, 0..1 (default 0.5)
@@ -66,14 +66,14 @@ float3 LavaColour(float heat, float3 base) {
 }
 
 float4 main(PSIn i) : SV_Target {
-    float size   = g_fxParam[0].x > 0.0 ? g_fxParam[0].x : 2.2;
-    float speed  = g_fxParam[0].y > 0.0 ? g_fxParam[0].y : 1.0;
-    float depth  = g_fxParam[0].z > 0.0 ? g_fxParam[0].z : 0.5;
-    float rimW   = g_fxParam[0].w > 0.0 ? saturate(g_fxParam[0].w) : 0.5;
+    float size   = max(g_fxParam[0].x, 0.05);   // divides below
+    float speed  = g_fxParam[0].y;
+    float depth  = g_fxParam[0].z;
+    float rimW   = saturate(g_fxParam[0].w);
     float3 base  = dot(g_fxParam[1].xyz, 1.0) > 0.0 ? g_fxParam[1].xyz : float3(1.0, 0.40, 0.06);
-    float glowK  = g_fxParam[1].w > 0.0 ? g_fxParam[1].w : 1.0;
-    float refrPx = g_fxParam[2].x > 0.0 ? g_fxParam[2].x : 25.0;
-    float bubK   = g_fxParam[2].y > 0.0 ? saturate(g_fxParam[2].y) : 0.5;
+    float glowK  = g_fxParam[1].w;
+    float refrPx = g_fxParam[2].x;
+    float bubK   = saturate(g_fxParam[2].y);
     float t = Time() * speed;
 
     float3 N = Normal(i);

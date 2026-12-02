@@ -7,9 +7,9 @@
 #include "weaponfx.hlsli"
 
 float4 main(PSIn i) : SV_Target {
-    float speed  = g_fxParam[0].x > 0.0 ? g_fxParam[0].x : 1.2;
-    float ripple = g_fxParam[0].y > 0.0 ? g_fxParam[0].y : 0.35;
-    float rough  = g_fxParam[0].z > 0.0 ? g_fxParam[0].z : 0.4;
+    float speed  = g_fxParam[0].x;
+    float ripple = g_fxParam[0].y;
+    float rough  = g_fxParam[0].z;
     float3 cGold = dot(g_fxParam[1].xyz, 1.0) > 0.0 ? g_fxParam[1].xyz : float3(1.0, 0.78, 0.28);
     float3 cRose = dot(g_fxParam[2].xyz, 1.0) > 0.0 ? g_fxParam[2].xyz : float3(1.0, 0.42, 0.32);
 

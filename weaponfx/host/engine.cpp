@@ -106,24 +106,44 @@ unsigned SlotOf(uintptr_t p, unsigned size) {
     return (unsigned)(((uint64_t)p * 0x9E3779B97F4A7C15ull) >> 40) % size;
 }
 
+// A verdict cached by material address outlives the material: the engine frees materials
+// (a team swap, a new loadout, a map) and a new one may come at the same address - a glove's
+// composite where a weapon's material was, and the glove was drawn as the weapon (2026-12-02,
+// gloves with the weapon's effect after a swap to CT). Each entry also keeps the material's
+// parameter block pointer, a heap object of its own made with the material; a hit whose block
+// differs is a new material and is worked out again. The two words are not written together:
+// a torn pair only costs a recompute (the verdict sits in the key word itself).
+std::atomic<uintptr_t> g_ShaderStamp[kCacheSize];
+
+uintptr_t MaterialStamp(void* mat) {
+    void* block = nullptr;
+    return ReadPtr((uintptr_t)mat + kMatParamBlock, &block) ? (uintptr_t)block : 0;
+}
+
 uintptr_t ShaderClassOf(void* mat) {
     if (!mat) return kOther;
     const uintptr_t key = (uintptr_t)mat;
-    std::atomic<uintptr_t>& slot = g_ShaderCache[SlotOf(key, kCacheSize)];
-    const uintptr_t c = slot.load(std::memory_order_relaxed);
-    if ((c & ~kClassBits) == key) return c & kClassBits;
-    void* block = nullptr;
+    const unsigned at = SlotOf(key, kCacheSize);
+    std::atomic<uintptr_t>& slot = g_ShaderCache[at];
+    const uintptr_t c = slot.load(std::memory_order_acquire);
+    const uintptr_t stamp = MaterialStamp(mat);
+    if ((c & ~kClassBits) == key && stamp && g_ShaderStamp[at].load(std::memory_order_relaxed) == stamp)
+        return c & kClassBits;
+    void* block = (void*)stamp;
     void* name = nullptr;
     char buf[sizeof(kCharacterShader)] = {};
     uintptr_t cls = kOther;
-    if (ReadPtr(key + kMatParamBlock, &block) && block && ReadPtr((uintptr_t)block + kParamShaderName, &name) && name &&
+    if (block && ReadPtr((uintptr_t)block + kParamShaderName, &name) && name &&
         ReadMem((uintptr_t)name, buf, sizeof(kWeaponShader))) {
         if (memcmp(buf, kWeaponShader, sizeof(kWeaponShader)) == 0) cls = kWeaponShaderClass;   // the terminator too
         else if (ReadMem((uintptr_t)name, buf, sizeof(kCharacterShader)) &&
                  memcmp(buf, kCharacterShader, sizeof(kCharacterShader)) == 0)
             cls = kCharacterShaderClass;
     }
-    if (!(key & kClassBits)) slot.store(key | cls, std::memory_order_relaxed);
+    if (!(key & kClassBits) && stamp) {
+        g_ShaderStamp[at].store(stamp, std::memory_order_relaxed);
+        slot.store(key | cls, std::memory_order_release);
+    }
     return cls;
 }
 
@@ -208,6 +228,7 @@ bool IsGloveModel(const char* path) {
 // the low bit (materials are 2 KB-aligned).
 constexpr int kGloveCache = 256;
 std::atomic<uintptr_t> g_GloveCache[kGloveCache];
+std::atomic<uintptr_t> g_GloveStamp[kGloveCache];   // the material's parameter block, as in g_ShaderStamp
 // Distinct csgo_character materials logged so far, so the log says once what
 // each arm, sleeve and glove material is called - and does not grow per pass.
 constexpr unsigned kMaxLoggedMaterials = 64;
@@ -251,9 +272,12 @@ int CharacterTarget(uintptr_t item) {
     void* mat = nullptr;
     if (!ReadPtr(item + kItemMat, &mat) || !mat) return WeaponFx::kNone;
     const uintptr_t key = (uintptr_t)mat;
-    std::atomic<uintptr_t>& slot = g_GloveCache[SlotOf(key, kGloveCache)];
-    const uintptr_t c = slot.load(std::memory_order_relaxed);
-    if ((c & ~(uintptr_t)7) == key && (c & 7) != 0) return (c & 7) == 1 ? WeaponFx::kNone : (int)(c & 7) - 1;
+    const unsigned at = SlotOf(key, kGloveCache);
+    std::atomic<uintptr_t>& slot = g_GloveCache[at];
+    const uintptr_t c = slot.load(std::memory_order_acquire);
+    const uintptr_t stamp = MaterialStamp(mat);
+    if ((c & ~(uintptr_t)7) == key && (c & 7) != 0 && stamp && g_GloveStamp[at].load(std::memory_order_relaxed) == stamp)
+        return (c & 7) == 1 ? WeaponFx::kNone : (int)(c & 7) - 1;
     char name[260];
     if (!MaterialName(mat, name, sizeof(name))) return WeaponFx::kNone;   // not cached: a material mid-teardown
     char model[260];
@@ -268,8 +292,10 @@ int CharacterTarget(uintptr_t item) {
     // the glove was left out for good - or for as long as nobody re-evaluated it
     // (2026-11-20: one glove without the effect, a bit of it blinking).
     const bool composite = strstr(name, "compmat") != nullptr;
-    if (target != WeaponFx::kNone || haveModel || !composite)
-        slot.store((key & ~(uintptr_t)7) | (target == WeaponFx::kNone ? 1u : (uintptr_t)(target + 1)), std::memory_order_relaxed);
+    if (stamp && (target != WeaponFx::kNone || haveModel || !composite)) {
+        g_GloveStamp[at].store(stamp, std::memory_order_relaxed);
+        slot.store((key & ~(uintptr_t)7) | (target == WeaponFx::kNone ? 1u : (uintptr_t)(target + 1)), std::memory_order_release);
+    }
     if (g_LoggedMaterials.fetch_add(1, std::memory_order_relaxed) < kMaxLoggedMaterials) {
         static const char* const kPart[] = { "", " - gloves", " - hands", " - sleeves" };
         Log("engine: character material %s (%p, model %s)%s", name, mat, haveModel ? model : "?",
@@ -278,13 +304,38 @@ int CharacterTarget(uintptr_t item) {
     return target;
 }
 
-// Whose the item is: kWeapon, one of the character parts, or kNone. The model of
+// A charm (keychain) hung on the weapon: a weapon-shader item of its own, with a target of its own.
+bool IsCharmModel(const char* path) { return strstr(path, "/keychains/") || strstr(path, "/charms/"); }
+
+// Whose the item is: kWeapon, kCharm, one of the character parts, or kNone. The model of
 // a glove is read only when the gloves are wanted (`gloves`).
 int ItemTarget(uintptr_t item, bool gloves) {
     void* mat = nullptr;
     if (!ReadPtr(item + kItemMat, &mat)) return WeaponFx::kNone;
     const uintptr_t cls = ShaderClassOf(mat);
-    if (cls == kWeaponShaderClass) return kWeapon;
+    if (cls == kWeaponShaderClass) {
+        char m[260];
+        return ItemModel(item, m, sizeof(m)) && IsCharmModel(m) ? WeaponFx::kCharm : kWeapon;
+    }
+    // A charm with a shader of its own (2026-11-26: a flask with liquid inside, not csgo_weapon.vfx):
+    // told by its model alone. Only viewmodel lists come here, so the model read is a few items a call.
+    if (cls == kOther && mat) {
+        char m[260];
+        if (ItemModel(item, m, sizeof(m)) && IsCharmModel(m)) {
+            static std::atomic<unsigned> s_logged{0};
+            if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                void* block = nullptr;
+                void* name = nullptr;
+                char shader[64] = {};
+                if (ReadPtr((uintptr_t)mat + kMatParamBlock, &block) && block &&
+                    ReadPtr((uintptr_t)block + kParamShaderName, &name) && name)
+                    ReadMem((uintptr_t)name, shader, sizeof(shader) - 1);
+                shader[sizeof(shader) - 1] = 0;
+                Log("engine: charm with its own shader %s, model %s (material %p)", shader[0] ? shader : "?", m, mat);
+            }
+            return WeaponFx::kCharm;
+        }
+    }
     if (cls == kCharacterShaderClass && gloves) return CharacterTarget(item);
     return WeaponFx::kNone;
 }
@@ -294,6 +345,10 @@ char g_Model[kTargets][260] = {};
 std::atomic<unsigned> g_ModelSeq[kTargets] = {};      // odd while g_Model is written
 std::atomic<unsigned> g_ModelSerial[kTargets] = {};
 SRWLOCK g_ModelWrite = SRWLOCK_INIT;                  // one writer at a time (several workers)
+// The hands' and sleeves' own model (the agent's arms): their section is fixed ("hands"), but the
+// skin colour WeaponFX works out for them is per model, so a change of agent is followed too.
+char g_Agent[kTargets][260] = {};
+std::atomic<unsigned> g_AgentSerial[kTargets] = {};
 
 // `path` cut after the glove's own folder: ".../arms/glove_hardknuckle".
 bool CutGloveFolder(char* path) {
@@ -317,9 +372,32 @@ bool GloveFolder(uintptr_t item, char* out, size_t cap) {
     return ItemModel(item, out, cap) && CutGloveFolder(out);
 }
 
+// A model hung on the weapon - a name tag, a keychain, a charm - is drawn with the weapon's own
+// shader, as its own scene object. Taken for "the weapon in hands" it made the weapon's section
+// ([weapon_snip_ssg08]) flip to [nametag_module] and back (about 40% of the model notes in one log),
+// so a weapon's own settings applied now and then.
+bool IsAccessoryModel(const char* path) {
+    return strstr(path, "/nametag/") || strstr(path, "/keychains/") || strstr(path, "/charms/") || strstr(path, "/stickers/");
+}
+
 void NoteModel(int target, uintptr_t item) {
     char path[260];
-    if (target == WeaponFx::kHands || target == WeaponFx::kSleeves || target == WeaponFx::kAttach) {
+    if (target == WeaponFx::kHands || target == WeaponFx::kSleeves) {
+        char agent[260];
+        if (ItemModel(item, agent, sizeof(agent))) {
+            AcquireSRWLockExclusive(&g_ModelWrite);
+            if (strcmp(agent, g_Agent[target]) != 0) {
+                strcpy_s(g_Agent[target], agent);
+                g_AgentSerial[target].fetch_add(1, std::memory_order_relaxed);
+            }
+            ReleaseSRWLockExclusive(&g_ModelWrite);
+        }
+    }
+    if (target == WeaponFx::kCharm) {
+        // The charm's own model (weapons/keychains/.../kc_*.vmdl): its skin colour and the skin
+        // logger go by it. Its settings are per weapon all the same (Config takes the weapon's).
+        if (!ItemModel(item, path, sizeof(path))) return;
+    } else if (target == WeaponFx::kHands || target == WeaponFx::kSleeves || target == WeaponFx::kAttach) {
         // No model of their own: one section ("hands", "sleeves", "attachments"), seen once.
         strcpy_s(path, target == WeaponFx::kHands ? "hands" : target == WeaponFx::kSleeves ? "sleeves" : "attachments");
     } else if (!(target == kGloves ? GloveFolder(item, path, sizeof(path)) : ItemModel(item, path, sizeof(path)))) {
@@ -331,6 +409,15 @@ void NoteModel(int target, uintptr_t item) {
         strcpy_s(g_Model[target], path);
         g_ModelSeq[target].fetch_add(1, std::memory_order_acq_rel);
         g_ModelSerial[target].fetch_add(1, std::memory_order_relaxed);
+        // Another weapon in hands: the charm is gone until its own item is seen again (a knife,
+        // a weapon without one has none - it kept the last charm's model and colour).
+        constexpr int kC = WeaponFx::kCharm;
+        if (target == kWeapon && g_Model[kC][0]) {
+            g_ModelSeq[kC].fetch_add(1, std::memory_order_acq_rel);
+            g_Model[kC][0] = 0;
+            g_ModelSeq[kC].fetch_add(1, std::memory_order_acq_rel);
+            g_ModelSerial[kC].fetch_add(1, std::memory_order_relaxed);
+        }
     }
     ReleaseSRWLockExclusive(&g_ModelWrite);
 }
@@ -355,11 +442,11 @@ void NoteItemModels(uintptr_t base, int count, const int8_t* targets) {
         for (int k = 0; k < g_SeenCount && !seen; ++k) seen = g_SeenObj[k] == sobj;
         if (seen) continue;
         g_SeenObj[g_SeenCount++] = sobj;
-        if (targets[i] != kWeapon) continue;   // one scene object for arms and gloves; their materials are logged
+        if (targets[i] != kWeapon && targets[i] != WeaponFx::kCharm) continue;   // one scene object for arms and gloves; their materials are logged
         char path[260];
         void* mat = nullptr;
         ReadPtr(e + kItemMat, &mat);
-        Log("engine: weapon item %d/%d model %s (scene object %p, material %p)", i, count,
+        Log("engine: %s item %d/%d model %s (scene object %p, material %p)", targets[i] == kWeapon ? "weapon" : "charm", i, count,
             ItemModel(e, path, sizeof(path)) ? path : "?", sobj, mat);
     }
     ReleaseSRWLockExclusive(&g_ModelWrite);
@@ -409,7 +496,7 @@ thread_local QueuedTarget g_Queued[kTargets];
 thread_local int g_QueuedTotal = 0;
 
 void FlushQueued(RenderObjectsFn orig, void** result) {
-    constexpr int kOrder[4] = { WeaponFx::kHands, kGloves, WeaponFx::kSleeves, kWeapon };
+    constexpr int kOrder[5] = { WeaponFx::kHands, kGloves, WeaponFx::kSleeves, kWeapon, WeaponFx::kCharm };
     void* lastRes = nullptr;
     for (int t : kOrder) {
         QueuedTarget& q = g_Queued[t];
@@ -514,6 +601,13 @@ bool MarkItems(RenderObjectsFn orig, void* p1, void* p2, void* items, int count,
     return true;
 }
 
+// The viewmodel is someone else's (spectating another player, the script says): no shader, no chams.
+std::atomic<bool> g_ForeignViewmodel{false};
+// The weapon in hands was first owned by someone else (picked up; the script compares its original
+// owner with the local SteamID): the weapon and its charm stay as the game draws them, the hands,
+// gloves and sleeves keep their settings.
+std::atomic<bool> g_HeldForeign{false};
+
 bool HandleImpl(RenderObjectsFn orig, void* p1, void* p2, void* items, int count, void* p5, void* L, void* p7,
                 void** result) {
     uint64_t view = 0;
@@ -521,12 +615,15 @@ bool HandleImpl(RenderObjectsFn orig, void* p1, void* p2, void* items, int count
     if (!items || !L || count <= 0 || count > kMaxItems || !ReadMem((uintptr_t)L + kPassViewBits, &view, 8) ||
         !(view & kViewIsViewmodel) || !ReadMem((uintptr_t)L + kPassLflags, &lflags, 4))
         return false;
+    if (g_ForeignViewmodel.load(std::memory_order_relaxed)) return false;   // someone else's: as the game draws it
     WeaponFx::SetViewmodelPass(true);   // cleared by the hook's guard when the call returns
+    const bool heldForeign = g_HeldForeign.load(std::memory_order_relaxed);
     void* marker[kTargets] = {};
     Mode mode[kTargets] = {};
     unsigned on = 0;
     for (int t = 0; t < kTargets; ++t) {
         mode[t] = (Mode)g_Mode[t].load(std::memory_order_relaxed);
+        if (heldForeign && (t == kWeapon || t == WeaponFx::kCharm)) mode[t] = Mode::Off;
         marker[t] = mode[t] == Mode::Off ? nullptr : Material::MarkerIfReady(t);
         if (marker[t]) on |= 1u << t;
     }
@@ -563,7 +660,21 @@ bool HandleImpl(RenderObjectsFn orig, void* p1, void* p2, void* items, int count
         return StripMarked(orig, p1, p2, items, count, p5, L, p7, strip, result);
     }
     for (int t = 0; t < kTargets; ++t)
-        if (first[t] >= 0) NoteModel(t, base + (size_t)first[t] * g_Stride);
+        if (first[t] >= 0) {
+            // The weapon is the first item that is not an accessory of it; a call that holds only an
+            // accessory (the viewmodel arrives one item at a time) leaves the model as it was.
+            uintptr_t item = base + (size_t)first[t] * g_Stride;
+            if (t == kWeapon) {
+                item = 0;
+                for (int i = first[t]; i < count && !item; ++i) {
+                    if (cl.target[i] != kWeapon) continue;
+                    char m[260];
+                    const uintptr_t at = base + (size_t)i * g_Stride;
+                    if (ItemModel(at, m, sizeof(m)) && !IsAccessoryModel(m)) item = at;
+                }
+            }
+            if (item) NoteModel(t, item);
+        }
     NoteItemModels(base, count, cl.target);
     if (!on) {
         if (g_QueuedTotal > 0) DropQueued();
@@ -664,12 +775,19 @@ std::atomic<uint32_t> g_AttachIdx[kMaxAttach] = {};
 std::atomic<int> g_AttachN{0};
 std::atomic<unsigned> g_AttachItems{0};
 
-bool IsAttachIndex(uint32_t index) {
+// The script hands over full entity handles (index | serial << 15): a scene object's handle must
+// match all of it, so an entity that took over the index of a weapon the local player no longer
+// owns (dropped, or the index reused) is not his. An older script hands over bare indices (<= 0x7FFF):
+// those are matched by index alone.
+bool IsAttachHandle(uint32_t handle) {
     const int n = g_AttachN.load(std::memory_order_acquire);
-    for (int i = 0; i < n; ++i)
-        if (g_AttachIdx[i].load(std::memory_order_relaxed) == index) return true;
+    for (int i = 0; i < n; ++i) {
+        const uint32_t v = g_AttachIdx[i].load(std::memory_order_relaxed);
+        if (v > 0x7FFF ? v == handle : v == (handle & 0x7FFF)) return true;
+    }
     return false;
 }
+
 
 bool HandleAttach(RenderObjectsFn orig, void* p1, void* p2, void* items, int count, void* p5, void* L, void* p7,
                   void** result) {
@@ -694,9 +812,30 @@ bool HandleAttach(RenderObjectsFn orig, void* p1, void* p2, void* items, int cou
         void* mat = nullptr;
         void* sobj = nullptr;
         uint32_t handle = 0;
-        if (!ReadPtr(item + kItemMat, &mat) || ShaderClassOf(mat) != kWeaponShaderClass) continue;
+        // Any shader but the character's: the molotov's bottle and the healthshot are glass and liquid,
+        // not csgo_weapon.vfx, and were left as they are (2026-11-26). Only the owner's weapons are listed.
+        if (!ReadPtr(item + kItemMat, &mat) || !mat) continue;
+        const uintptr_t cls = ShaderClassOf(mat);
+        if (cls == kCharacterShaderClass) continue;
         if (!ReadPtr(item + kItemSobj, &sobj) || !sobj || !ReadMem((uintptr_t)sobj + kSobjEntity, &handle, 4)) continue;
-        if (!IsAttachIndex(handle & 0x7FFF)) continue;
+        if (!IsAttachHandle(handle)) continue;
+#ifndef WFX_PUBLIC
+        if (cls != kWeaponShaderClass) {
+            static std::atomic<unsigned> s_logged{0};
+            if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                void* block = nullptr;
+                void* name = nullptr;
+                char shader[64] = {};
+                if (ReadPtr((uintptr_t)mat + kMatParamBlock, &block) && block &&
+                    ReadPtr((uintptr_t)block + kParamShaderName, &name) && name)
+                    ReadMem((uintptr_t)name, shader, sizeof(shader) - 1);
+                shader[sizeof(shader) - 1] = 0;
+                char m[260];
+                Log("engine: attachment with its own shader %s, model %s", shader[0] ? shader : "?",
+                    ItemModel(item, m, sizeof(m)) ? m : "?");
+            }
+        }
+#endif
         targets[i] = (int8_t)WeaponFx::kAttach;
         if (!found) firstItem = item;
         ++found;
@@ -722,6 +861,223 @@ bool HandleAttach(RenderObjectsFn orig, void* p1, void* p2, void* items, int cou
                      result);
 }
 
+// --- built-in chams --------------------------------------------------------------
+// The charm in the viewmodel and the attachments in the world get a chams material and a tint
+// on their items, in place, for the one call; the engine draws them as it draws any material
+// (its own lighting, bloom, depth) and WeaponFX's draw side never sees them as its own. The
+// depth passes keep the item as it is: the same geometry gives the same depth.
+std::atomic<int> g_ChamsPreset[kTargets] = {};   // preset + 1; 0 off
+std::atomic<uint32_t> g_ChamsRgba[kTargets] = {};
+
+struct SwappedItem { uintptr_t item; void* mat; void* mat2; uint32_t color; };
+constexpr int kMaxSwapped = 64;
+
+// Puts the chams on this call's items of a chams target; returns how many were changed, with
+// what they held in `saved` for RestoreChams.
+// The world's passes the cheat menu's chams touch: the main view's (bit 0x2000000000000 of the
+// pass's view bits, read off its item lists 2026-11-26). Another one (view bits 1 alone, lflags
+// 0x00403800) keeps the item as it is.
+constexpr uint64_t kViewMainScene = 0x2000000000000ull;
+
+// A translucent attachment keeps its depth in the main view as the cheat menu's do: drawn there
+// with the opaque material of the same look (Solid, Flat and Bloom: the opaque Flat; Latex and
+// Metallic: their own). The others (Default, Glow, Wireframe) have no depth draw: -1.
+// An item's +0x28 is not a material but a key: the hash of the render state of one of the
+// material's variants, which says how the draw is set up (blend, depth, the translucent sort).
+// Variants: an array at CMaterial2 +0x418, stride 0xA0, key at +0x28 (2026-11-26: the weapon's
+// colour pass takes variant 1, its depth pass variant 2). The cheat menu's chams put the key of the
+// same variant of their own material there; with the material's pointer in its place a
+// translucent chams drew with the wrong state - darker instead of see-through, black at alpha 0.
+constexpr size_t kMatVariants = 0x418;
+constexpr size_t kVariantStride = 0xA0;
+constexpr size_t kVariantKey = 0x28;
+constexpr int kMaxVariants = 4;
+
+bool VariantKey(void* mat, int index, uint64_t* key) {
+    void* base = nullptr;
+    return ReadPtr((uintptr_t)mat + kMatVariants, &base) && base &&
+           ReadMem((uintptr_t)base + (size_t)index * kVariantStride + kVariantKey, key, sizeof(*key)) && *key;
+}
+
+// The key of `to`'s variant that matches the one `from` drew with (`fromKey`). When the old key is
+// not among `from`'s variants, the variant the pass usually takes (colour 1, depth 2); when nothing
+// reads, the material pointer as before.
+uint64_t VariantKeyFor(void* to, void* from, uint64_t fromKey, bool depthPass) {
+    int index = -1;
+    for (int i = 0; i < kMaxVariants && index < 0; ++i) {
+        uint64_t k = 0;
+        if (VariantKey(from, i, &k) && k == fromKey) index = i;
+    }
+    if (index < 0) index = depthPass ? 2 : 1;
+    uint64_t key = 0;
+    return VariantKey(to, index, &key) ? key : (uint64_t)to;
+}
+
+int DepthPresetOf(int preset) {
+    return preset >= 1 && preset <= 3 ? 2 : preset == 4 || preset == 6 ? preset : -1;
+}
+
+int ApplyChams(void* items, int count, void* L, SwappedItem* saved) {
+    // Viewmodel: the weapon and its charm; the world: the attachments.
+    int preset[kTargets];
+    bool any = false;
+    for (int t = 0; t < kTargets; ++t) {
+        preset[t] = g_ChamsPreset[t].load(std::memory_order_relaxed) - 1;
+        any = any || preset[t] >= 0;
+    }
+    if (!any || !items || !L || count <= 0 || count > kMaxItems || g_Stride == 0 || g_Stride > 0x80) return 0;
+    uint64_t view = 0;
+    uint32_t lflags = 0;
+    if (!ReadMem((uintptr_t)L + kPassViewBits, &view, 8) || !ReadMem((uintptr_t)L + kPassLflags, &lflags, 4)) return 0;
+    const bool vm = (view & kViewIsViewmodel) != 0;
+    // Viewmodel chams are the weapon's and the charm's only: none on someone else's viewmodel or gun.
+    if (vm && (g_ForeignViewmodel.load(std::memory_order_relaxed) || g_HeldForeign.load(std::memory_order_relaxed))) return 0;
+    const bool depth = (lflags & kLflagDepth) != 0;
+    if (vm ? (preset[kWeapon] < 0 && preset[WeaponFx::kCharm] < 0) : preset[WeaponFx::kAttach] < 0) return 0;
+    if (!vm && (!(view & kViewMainScene) || !WeaponFx::InAttachmentPass() || g_AttachN.load(std::memory_order_relaxed) <= 0)) return 0;
+    if (depth) {
+        // Only the world's translucent attachments with a depth look (DepthPresetOf) come here.
+        const int a = WeaponFx::kAttach;
+        if (vm || preset[a] < 0 || (g_ChamsRgba[a].load(std::memory_order_relaxed) >> 24) == 255 || DepthPresetOf(preset[a]) < 0)
+            return 0;
+    }
+    uint32_t rgba[kTargets] = {};
+    void* mat[kTargets] = {};
+    bool ready[kTargets] = {};
+    for (int t = 0; t < kTargets; ++t) {
+        if (preset[t] < 0) continue;
+        rgba[t] = g_ChamsRgba[t].load(std::memory_order_relaxed);
+        if (depth) {
+            const int dp = DepthPresetOf(preset[t]);
+            mat[t] = dp > 0 ? Material::ChamsIfReady(dp, rgba[t] | 0xFF000000u) : nullptr;
+            ready[t] = mat[t] != nullptr;
+            continue;
+        }
+        mat[t] = preset[t] > 0 ? Material::ChamsIfReady(preset[t], rgba[t]) : nullptr;
+        ready[t] = preset[t] == 0 || mat[t];   // not made yet: the items stay as they are
+    }
+    int n = 0;
+    const uintptr_t base = (uintptr_t)items;
+    for (int i = 0; i < count && n < kMaxSwapped; ++i) {
+        const uintptr_t item = base + (size_t)i * g_Stride;
+        int t = WeaponFx::kAttach;
+        if (vm) {
+            t = ItemTarget(item, false);
+            if (t != kWeapon && t != WeaponFx::kCharm) continue;
+            if (!ready[t]) continue;
+            // The settings follow the models, swapped or not (the weapon's: not an accessory of it).
+            char m[260];
+            if (t == WeaponFx::kCharm) NoteModel(t, item);
+            else if (ItemModel(item, m, sizeof(m)) && !IsAccessoryModel(m)) NoteModel(t, item);
+        } else {
+            if (!ready[t]) continue;
+            // Any shader: grenades on the belt are not csgo_weapon. Only the owner's entities are listed.
+            void* sobj = nullptr;
+            uint32_t handle = 0;
+            if (!ReadPtr(item + kItemSobj, &sobj) || !sobj || !ReadMem((uintptr_t)sobj + kSobjEntity, &handle, 4)) continue;
+            if (!IsAttachHandle(handle)) continue;
+        }
+        SwappedItem& s = saved[n];
+        s.item = item;
+        if (!ReadPtr(item + kItemMat, &s.mat) || !ReadPtr(item + kItemMat2, &s.mat2) ||
+            !ReadMem(item + kItemColor, &s.color, sizeof(s.color)))
+            continue;
+        void* use = mat[t];
+        if (!depth && preset[t] == 0 && (rgba[t] >> 24) < 255) {
+            // Default, not opaque: a translucent copy of this item's own material (made on the render
+            // thread; until it exists the item stays as it is).
+            use = Material::ChamsCopyIfReady(s.mat);
+            if (!use) {
+                Material::RequestChamsCopy(s.mat);
+                continue;
+            }
+        }
+        if (use) {
+            *(void**)(item + kItemMat) = use;
+            *(uint64_t*)(item + kItemMat2) = VariantKeyFor(use, s.mat, (uint64_t)s.mat2, depth);
+        }
+        *(uint32_t*)(item + kItemColor) = rgba[t];
+        ++n;
+    }
+    return n;
+}
+
+bool AnyTranslucentChams() {
+    for (int t = 0; t < kTargets; ++t)
+        if (g_ChamsPreset[t].load(std::memory_order_relaxed) > 0 && (g_ChamsRgba[t].load(std::memory_order_relaxed) >> 24) < 255)
+            return true;
+    return false;
+}
+
+// Translucent chams (a colour with alpha < 255): the cheat menu's own draw such an item in the
+// colour pass only - it leaves the depth passes (read off the item lists 2026-11-26). Kept there,
+// the item's own material drew an opaque black silhouette under the see-through colour. Writes the
+// items that stay to `out` and returns their count; -1 when none is left out (the call as it is).
+int ChamsStrip(void* items, int count, void* L, uint8_t* out) {
+    bool trans[kTargets] = {};
+    int preset[kTargets];
+    bool any = false;
+    for (int t = 0; t < kTargets; ++t) {
+        preset[t] = g_ChamsPreset[t].load(std::memory_order_relaxed) - 1;
+        trans[t] = preset[t] >= 0 && (g_ChamsRgba[t].load(std::memory_order_relaxed) >> 24) < 255;
+        any = any || trans[t];
+    }
+    if (!any || !items || !L || count <= 0 || count > kMaxItems || g_Stride == 0 || g_Stride > 0x80 ||
+        (size_t)count * g_Stride > kScratchBytes)
+        return -1;
+    uint64_t view = 0;
+    uint32_t lflags = 0;
+    if (!ReadMem((uintptr_t)L + kPassViewBits, &view, 8) || !ReadMem((uintptr_t)L + kPassLflags, &lflags, 4) ||
+        !(lflags & kLflagDepth))
+        return -1;
+    const bool vm = (view & kViewIsViewmodel) != 0;
+    if (vm && (g_ForeignViewmodel.load(std::memory_order_relaxed) || g_HeldForeign.load(std::memory_order_relaxed))) return -1;
+    if (vm ? !trans[kWeapon] && !trans[WeaponFx::kCharm] : !trans[WeaponFx::kAttach]) return -1;
+    // The world: the main view's depth only (another view's is a shadow map: the item stays in it).
+    // Kept in the main depth, a translucent attachment stopped the world behind it from being drawn
+    // (its colour then blended over an empty frame: black at alpha 0). The cheat menu's leave it out.
+    if (!vm && (!(view & kViewMainScene) || !WeaponFx::InAttachmentPass() || g_AttachN.load(std::memory_order_relaxed) <= 0))
+        return -1;
+    const uintptr_t base = (uintptr_t)items;
+    int n = 0;
+    bool left = false;
+    for (int i = 0; i < count; ++i) {
+        const uintptr_t item = base + (size_t)i * g_Stride;
+        int t = -1;
+        if (vm) {
+            t = ItemTarget(item, false);
+        } else {
+            void* sobj = nullptr;
+            uint32_t handle = 0;
+            if (ReadPtr(item + kItemSobj, &sobj) && sobj && ReadMem((uintptr_t)sobj + kSobjEntity, &handle, 4) &&
+                IsAttachHandle(handle))
+                t = WeaponFx::kAttach;
+        }
+        bool strip = t >= 0 && t < kTargets && trans[t] && (vm ? t == kWeapon || t == WeaponFx::kCharm : t == WeaponFx::kAttach);
+        if (strip) {
+            // Only once its colour draw has a material: until then the item stays whole.
+            void* m = nullptr;
+            if (preset[t] == 0) strip = ReadPtr(item + kItemMat, &m) && Material::ChamsCopyIfReady(m);
+            else strip = Material::ChamsIfReady(preset[t], g_ChamsRgba[t].load(std::memory_order_relaxed)) != nullptr;
+        }
+        if (strip) {
+            left = true;
+            continue;
+        }
+        if (!ReadMem(item, out + (size_t)n * g_Stride, g_Stride)) return -1;
+        ++n;
+    }
+    return left ? n : -1;
+}
+
+void RestoreChams(const SwappedItem* saved, int n) {
+    for (int i = 0; i < n; ++i) {
+        *(void**)(saved[i].item + kItemMat) = saved[i].mat;
+        *(void**)(saved[i].item + kItemMat2) = saved[i].mat2;
+        *(uint32_t*)(saved[i].item + kItemColor) = saved[i].color;
+    }
+}
+
 void* __fastcall HkRenderObjects(void* p1, void* p2, void* items, int count, void* p5, void* L, void* p7) {
     struct Guard {
         Guard() {
@@ -734,6 +1090,27 @@ void* __fastcall HkRenderObjects(void* p1, void* p2, void* items, int count, voi
             g_InHook.fetch_sub(1, std::memory_order_release);
         }
     } guard;
+    // Translucent chams leave the depth passes: the rest of the call goes on with the shorter list.
+    struct Scratch {
+        int slot = -1;
+        ~Scratch() { ReleaseScratch(slot); }
+    } scratch;
+    if (AnyTranslucentChams()) {
+        scratch.slot = ClaimScratch();
+        if (scratch.slot >= 0) {
+            const int kept = ChamsStrip(items, count, L, g_Scratch[scratch.slot]);
+            if (kept == 0) return nullptr;
+            if (kept > 0) {
+                items = g_Scratch[scratch.slot];
+                count = kept;
+            }
+        }
+    }
+    SwappedItem swapped[kMaxSwapped];
+    struct Restore {
+        const SwappedItem* s; int n;
+        ~Restore() { RestoreChams(s, n); }
+    } restore{ swapped, ApplyChams(items, count, L, swapped) };
     const RenderObjectsFn orig = (RenderObjectsFn)g_Det.orig;
     void* r = nullptr;
     if (HandleImpl(orig, p1, p2, items, count, p5, L, p7, &r)) return r;
@@ -795,7 +1172,7 @@ void ReorderItems(void* L, const uintptr_t* at, unsigned count) {
             if (WeaponFx::ReadsScene(t)) bias[t] = 10;
         }
     if (!any) return;
-    static const int kRank[kTargets] = { 3, 1, 0, 2, 4 };   // by Target: weapon, gloves, hands, sleeves, attachments
+    static const int kRank[kTargets] = { 3, 1, 0, 2, 4, 5 };   // by Target: weapon, gloves, hands, sleeves, attachments, charm
     unsigned idx[kMaxReorder];
     int rank[kMaxReorder];
     unsigned n = 0;
@@ -925,6 +1302,17 @@ bool Attach(size_t itemStride) {
 bool Handle(RenderObjectsFn orig, void* p1, void* p2, void* items, int count, void* p5, void* L, void* p7,
             void** result) {
     if (!g_Attached || !orig) return false;
+    SwappedItem swapped[kMaxSwapped];
+    const int n = ApplyChams(items, count, L, swapped);
+    if (n > 0) {
+        // The chams are drawn here, so they can be taken off again after the call.
+        void* r = nullptr;
+        if (!HandleImpl(orig, p1, p2, items, count, p5, L, p7, &r) && !HandleAttach(orig, p1, p2, items, count, p5, L, p7, &r))
+            r = orig(p1, p2, items, count, p5, L, p7);
+        RestoreChams(swapped, n);
+        if (result) *result = r;
+        return true;
+    }
     if (HandleImpl(orig, p1, p2, items, count, p5, L, p7, result)) return true;
     return HandleAttach(orig, p1, p2, items, count, p5, L, p7, result);
 }
@@ -940,7 +1328,7 @@ void SetAttachments(const unsigned* indices, int n) {
     if (!indices || n < 0) n = 0;
     if (n > kMaxAttach) n = kMaxAttach;
     g_AttachN.store(0, std::memory_order_release);   // never read half a list
-    for (int i = 0; i < n; ++i) g_AttachIdx[i].store(indices[i] & 0x7FFF, std::memory_order_relaxed);
+    for (int i = 0; i < n; ++i) g_AttachIdx[i].store(indices[i], std::memory_order_relaxed);
     g_AttachN.store(n, std::memory_order_release);
 }
 
@@ -949,6 +1337,27 @@ void SetMode(int target, Mode m) {
 }
 Mode GetMode(int target) {
     return target >= 0 && target < kTargets ? (Mode)g_Mode[target].load(std::memory_order_relaxed) : Mode::Off;
+}
+
+void SetViewmodelOwner(int own) {
+    const bool foreign = own == 0, held = own == 2;
+    if (g_ForeignViewmodel.exchange(foreign, std::memory_order_relaxed) != foreign)
+        Log("engine: viewmodel %s", foreign ? "is someone else's (spectating) - left as it is" : "is the local player's again");
+    if (g_HeldForeign.exchange(held, std::memory_order_relaxed) != held)
+        Log("engine: weapon in hands %s", held ? "was first owned by someone else - no shader on it" : "is the local player's own");
+}
+
+bool HasAttachments() { return g_AttachN.load(std::memory_order_relaxed) > 0; }
+
+void SetChams(int target, int preset, uint32_t rgba) {
+    if (target < 0 || target >= kTargets) return;
+    g_ChamsRgba[target].store(rgba, std::memory_order_relaxed);
+    g_ChamsPreset[target].store(preset < 0 ? 0 : preset + 1, std::memory_order_relaxed);
+}
+int Chams(int target, uint32_t* rgba) {
+    if (target < 0 || target >= kTargets) return -1;
+    if (rgba) *rgba = g_ChamsRgba[target].load(std::memory_order_relaxed);
+    return g_ChamsPreset[target].load(std::memory_order_relaxed) - 1;
 }
 
 void Model(int target, char* out, unsigned cap, unsigned* serial) {
@@ -975,6 +1384,12 @@ void Stats(unsigned* calls, unsigned* weaponItems, unsigned* stripped, unsigned*
 }
 
 unsigned GloveItems() { return g_GloveItems.load(); }
+
+unsigned SkinSerial(int target) {
+    if (target < 0 || target >= kTargets) return 0;
+    if (target == WeaponFx::kHands || target == WeaponFx::kSleeves) return g_AgentSerial[target].load(std::memory_order_relaxed);
+    return g_ModelSerial[target].load(std::memory_order_relaxed);
+}
 
 } // namespace Engine
 } // namespace Wfx

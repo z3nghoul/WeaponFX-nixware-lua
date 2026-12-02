@@ -14,9 +14,9 @@ float3 FoilPalette(float h) {
 }
 
 float4 main(PSIn i) : SV_Target {
-    float dens  = g_fxParam[0].x > 0.0 ? g_fxParam[0].x : 3.0;
-    float foilK = saturate(g_fxParam[0].y > 0.0 ? g_fxParam[0].y : 0.85);
-    float glitter = saturate(g_fxParam[0].z > 0.0 ? g_fxParam[0].z : 0.6);
+    float dens  = g_fxParam[0].x;
+    float foilK = saturate(g_fxParam[0].y);
+    float glitter = saturate(g_fxParam[0].z);
     float hueShift = g_fxParam[0].w;
     float3 cBase = dot(g_fxParam[1].xyz, 1.0) > 0.0 ? g_fxParam[1].xyz : float3(0.07, 0.07, 0.09);
 

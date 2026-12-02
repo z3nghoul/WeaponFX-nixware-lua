@@ -1,15 +1,15 @@
 // High-voltage electric lightning arcs dancing across the surface.
 //   param0.x   arc speed (default 1.8)
-//   param0.y   branch density (default 2.2)
+//   param0.y   branch density 0.1..9 (default 2.2)
 //   param0.z   glow intensity (default 1.5)
 //   param1.xyz lightning colour (default electric blue)
 //   param2.xyz core flash colour (default white-violet)
 #include "weaponfx.hlsli"
 
 float4 main(PSIn i) : SV_Target {
-    float speed = g_fxParam[0].x > 0.0 ? g_fxParam[0].x : 1.8;
-    float scale = g_fxParam[0].y > 0.0 ? g_fxParam[0].y : 2.2;
-    float glow  = g_fxParam[0].z > 0.0 ? g_fxParam[0].z : 1.5;
+    float speed = g_fxParam[0].x;
+    float scale = max(g_fxParam[0].y, 0.1);
+    float glow  = g_fxParam[0].z;
     float3 cArc  = dot(g_fxParam[1].xyz, 1.0) > 0.0 ? g_fxParam[1].xyz : float3(0.2, 0.55, 1.0);
     float3 cCore = dot(g_fxParam[2].xyz, 1.0) > 0.0 ? g_fxParam[2].xyz : float3(0.85, 0.9, 1.0);
 

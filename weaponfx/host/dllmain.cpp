@@ -6,7 +6,7 @@
 // %LOCALAPPDATA%\WeaponFX). Unload: the End key.
 //
 // nixware-lua build: kStandalone is false. The DLL is driven by
-// weaponfx_loader.lua from the Nixware menu: no own menu on Insert, no End
+// weaponfx.lua from the Nixware menu: no own menu on Insert, no End
 // key, and the script stops it through the exported WfxStop.
 
 #include "config.h"
@@ -79,8 +79,8 @@ void OnFrame(IDXGISwapChain* sc, ID3D11Device* dev) {
             if (serial) anySeen = true;
             if (serial != g_ModelSerial[t]) {
                 g_ModelSerial[t] = serial;
-                static const char* const kName[] = { "weapon", "gloves", "hands", "sleeves", "attachments" };
-                Wfx::Log("host: %s in hands %s", t >= 0 && t < 5 ? kName[t] : "?", model);
+                static const char* const kName[] = { "weapon", "gloves", "hands", "sleeves", "attachments", "charm" };
+                Wfx::Log("host: %s in hands %s", t >= 0 && t < WeaponFx::kTargets ? kName[t] : "?", model);
                 if (g_Wake) SetEvent(g_Wake);
             }
             // Created here, not on the scenesystem workers that use it: one
@@ -93,20 +93,44 @@ void OnFrame(IDXGISwapChain* sc, ID3D11Device* dev) {
             // 500ms texture-load delay.
             const bool readyToCreate = serial != 0 || (t == WeaponFx::kAttach && anySeen);
             if (readyToCreate && Wfx::Engine::GetMode(t) != Wfx::Engine::Mode::Off) Wfx::Material::Marker(t);
+            // The built-in chams' material, made here for the same reason (Default has none).
+            uint32_t chamsRgba = 0;
+            const int chamsPreset = Wfx::Engine::Chams(t, &chamsRgba);
+            // The attachments are seen in third person, with no viewmodel at all: a list of them
+            // from the script says the match is on as well.
+            const bool chamsReady = readyToCreate || (t == WeaponFx::kAttach && Wfx::Engine::HasAttachments());
+            if (chamsReady && chamsPreset > 0) Wfx::Material::Chams(chamsPreset, chamsRgba);
+            // Translucent attachments draw their depth with the opaque material of the same look
+            // (engine.cpp DepthPresetOf: Solid/Flat/Bloom the opaque Flat, Latex and Metallic their own).
+            if (chamsReady && t == WeaponFx::kAttach && (chamsRgba >> 24) < 255) {
+                const int dp = chamsPreset >= 1 && chamsPreset <= 3 ? 2 : chamsPreset == 4 || chamsPreset == 6 ? chamsPreset : -1;
+                if (dp > 0) Wfx::Material::Chams(dp, chamsRgba | 0xFF000000u);
+            }
+            if (chamsReady && chamsPreset == 0 && (chamsRgba >> 24) < 255) Wfx::Material::ServiceChamsCopies();
             // Re-read every frame: the engine may swap the views when it streams.
             ID3D11ShaderResourceView* a = nullptr;
             ID3D11ShaderResourceView* b = nullptr;
             Wfx::Material::MarkerViews(t, &a, &b);
             Wfx::D3d::SetMarkerViews(t, a, b);
-            if (t == WeaponFx::kAttach) {
+            if (t == WeaponFx::kAttach || t == WeaponFx::kCharm) {
                 ID3D11ShaderResourceView* a2 = nullptr;
                 ID3D11ShaderResourceView* b2 = nullptr;
                 Wfx::Material::MarkerViews2(t, &a2, &b2);
-                Wfx::D3d::SetAttachMarkerViews2(a2, b2);
+                Wfx::D3d::SetMarkerViews2(t, a2, b2);
             }
         }
     }
-    if (g_FxReady.load(std::memory_order_relaxed)) WeaponFx::NewFrame();
+    if (g_FxReady.load(std::memory_order_relaxed)) {
+#ifndef WFX_PUBLIC
+        // A new weapon, gloves or agent: that target's skin colour is worked out anew (SetModelSerial).
+        for (int t = WeaponFx::kWeapon; t <= WeaponFx::kSleeves; ++t) WeaponFx::SetModelSerial(t, Wfx::Engine::SkinSerial(t));
+        // The charm's colour is per item: the same charm model on the next weapon can hold another
+        // sticker (kc_missinglink_default), so a new weapon counts as a new charm too.
+        WeaponFx::SetModelSerial(WeaponFx::kCharm, Wfx::Engine::SkinSerial(WeaponFx::kCharm) * 2654435761u ^
+                                                   Wfx::Engine::SkinSerial(WeaponFx::kWeapon));
+#endif
+        WeaponFx::NewFrame();
+    }
     // Last: drawn over the finished frame, right before the game presents it.
     // Never initialised otherwise, so Menu::Detach / Shutdown have nothing to undo.
 #ifndef WFX_PUBLIC
@@ -212,8 +236,31 @@ extern "C" __declspec(dllexport) void WfxStop() {
     if (HANDLE wake = g_Wake) SetEvent(wake);
 }
 
+extern "C" __declspec(dllexport) void WfxPrecompile(const char* path) { WeaponFx::Precompile(path); }
+extern "C" __declspec(dllexport) int WfxPrewarmProgress(int* done, int* total, char* name, unsigned cap) {
+    return WeaponFx::PrewarmProgress(done, total, name, cap);
+}
 extern "C" __declspec(dllexport) void WfxSetThirdPerson(int on) { WeaponFx::SetThirdPerson(on != 0); }
+#ifndef WFX_PUBLIC
+// The skin logger script (skin_logger.lua): turns the skin colour work on or off, and reads a
+// target's colour (rgb[3]; returns 1 when known; serial = the model it belongs to).
+extern "C" __declspec(dllexport) void WfxSkinCapture(int on) { WeaponFx::SkinCapture(on != 0); }
+extern "C" __declspec(dllexport) int WfxGetSkinTone(int target, float* rgb, unsigned* serial, int* maps) {
+    return WeaponFx::SkinToneOf(target, rgb, serial, maps) ? 1 : 0;
+}
+// `target`'s model path into out; returns the serial WfxGetSkinTone's colour must match to be this model's.
+extern "C" __declspec(dllexport) unsigned WfxGetSkinModel(int target, char* out, unsigned cap) {
+    if (target < WeaponFx::kWeapon || target >= WeaponFx::kTargets || target == WeaponFx::kAttach) return 0;
+    if (out && cap) Wfx::Engine::Model(target, out, cap, nullptr);
+    if (target == WeaponFx::kCharm)   // as SetModelSerial gets it (see above)
+        return Wfx::Engine::SkinSerial(WeaponFx::kCharm) * 2654435761u ^ Wfx::Engine::SkinSerial(WeaponFx::kWeapon);
+    return Wfx::Engine::SkinSerial(target);
+}
+#endif
 extern "C" __declspec(dllexport) void WfxSetAttachments(const unsigned* indices, int n) { Wfx::Engine::SetAttachments(indices, n); }
+// 1: the viewmodel on screen is the local player's; 0: someone else's (spectating) - drawn as the game has it;
+// 2: the local player's, but the weapon in hands was first owned by someone else - the weapon and charm as the game has them.
+extern "C" __declspec(dllexport) void WfxSetViewmodelOwner(int own) { Wfx::Engine::SetViewmodelOwner(own); }
 
 #ifndef WFX_PUBLIC
 // Sky pass, for the host script (FFI).

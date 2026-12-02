@@ -16,9 +16,14 @@ using WeaponFx::kTargets;
 using WeaponFx::kWeapon;
 using WeaponFx::kGloves;
 
+#ifdef WFX_BETA
+constexpr char kFile[] = "weaponfx_beta.ini";   // the beta build keeps its own settings
+#else
 constexpr char kFile[] = "weaponfx.ini";
-const char* const kDefaultOf[kTargets] = { "default", "gloves", "hands", "sleeves", "attachments" };
+#endif
+const char* const kDefaultOf[kTargets] = { "default", "gloves", "hands", "sleeves", "attachments", "charm" };
 constexpr char kGlovePrefix[] = "glove_";
+constexpr char kCharmPrefix[] = "charm_";   // [charm_<weapon>]: the charm on that weapon, over [charm]
 constexpr ULONGLONG kFileCheckMs = 300;
 constexpr int kMaxWriteKeys = 16;
 
@@ -111,11 +116,20 @@ void WriteTemplate() {
     Log("config: wrote a template %s", IniPath());
 }
 
-// The section's value, else its target's default section's, else `fallback`.
+// The section's value, else its target's default section's, else `fallback`. The charm goes on
+// to the weapon's own: [charm_<weapon>], [charm], [<weapon>], [default] - with no charm section
+// of its own (the loader's "Override charm" off) it is drawn exactly like the weapon it hangs on.
 void Get(const Ini::File& f, const char* section, const char* key, const char* fallback, char* out, size_t cap) {
-    const char* def = kDefaultOf[TargetOf(section)];
+    const int t = TargetOf(section);
+    const char* def = kDefaultOf[t];
     if (section && section[0] && _stricmp(section, def) != 0 && Ini::Get(f, section, key, out, cap)) return;
     if (Ini::Get(f, def, key, out, cap)) return;
+    if (t == WeaponFx::kCharm) {
+        const char* weapon = section && !_strnicmp(section, kCharmPrefix, sizeof(kCharmPrefix) - 1)
+                                 ? section + sizeof(kCharmPrefix) - 1 : "";
+        if (weapon[0] && Ini::Get(f, weapon, key, out, cap)) return;
+        if (Ini::Get(f, kDefaultOf[kWeapon], key, out, cap)) return;
+    }
     strncpy_s(out, cap, fallback, _TRUNCATE);
 }
 
@@ -144,7 +158,27 @@ void Apply(int t, const char* section, const Settings& s, bool force) {
     Settings r = s;   // paths resolved
     Resolve(s.shader, r.shader, sizeof(r.shader));
     for (int i = 0; i < kSlots; ++i) Resolve(s.tex[i], r.tex[i], sizeof(r.tex[i]));
+    // Built-in "None": the model as the game draws it - no shader, no chams, the target left alone.
+    if (strcmp(r.shader, "builtin:none") == 0) r.shader[0] = 0;
     Engine::Mode mode = r.shader[0] ? r.mode : Engine::Mode::Off;
+
+    // Built-in chams: an engine material on the items (Engine::SetChams), no shader of ours - the
+    // target's own mode stays off. param0 = r g b preset (0..1, as the menu's colour), param1.x = alpha.
+    const bool chams = mode != Engine::Mode::Off && strcmp(r.shader, "builtin:nixware") == 0;
+    {
+        auto byte = [](float v) { return (uint32_t)(v <= 0.0f ? 0 : v >= 1.0f ? 255 : (int)(v * 255.0f + 0.5f)); };
+        const int preset = chams ? (int)(r.param[0][3] + 0.5f) : -1;
+        const uint32_t rgba = byte(r.param[0][0]) | byte(r.param[0][1]) << 8 | byte(r.param[0][2]) << 16 | byte(r.param[1][0]) << 24;
+        uint32_t oldRgba = 0;
+        const int oldPreset = Engine::Chams(t, &oldRgba);
+        Engine::SetChams(t, preset < 0 || preset > 7 ? -1 : preset, rgba);
+        if (preset != oldPreset || (chams && rgba != oldRgba))
+            Log("config: [%s] built-in chams %s", section, chams ? "on" : "off");
+        if (chams) {
+            mode = Engine::Mode::Off;
+            r.shader[0] = 0;
+        }
+    }
 
     // Off before the shader goes, on after it is in: the marker must never be
     // on the target with no shader to draw it (it would show as the marker).
@@ -190,6 +224,13 @@ void TickTarget(int t, bool force) {
     char model[kPath];
     unsigned serial = 0;
     Engine::Model(t, model, sizeof(model), &serial);
+    if (t == WeaponFx::kCharm) {
+        // The charm's settings go by the weapon it hangs on: [charm_<weapon>]. A new weapon or a
+        // new charm both mean a look at the section again.
+        unsigned charmSerial = serial;
+        Engine::Model(kWeapon, model, sizeof(model), &serial);
+        serial = serial * 65537u + charmSerial;
+    }
     const char* current = st.appliedSection[0] ? st.appliedSection : kDefaultOf[t];
     if (!force && serial == st.appliedSerial) {
         // Same model, same file: only the menu can have something to apply.
@@ -210,6 +251,12 @@ void TickTarget(int t, bool force) {
     ReleaseSRWLockExclusive(&g_PendingLock);
     char section[kPath];
     SectionOf(model, section, sizeof(section));
+    // The charm's section is [charm_<weapon>].
+    if (t == WeaponFx::kCharm && section[0]) {
+        char own[kPath];
+        _snprintf_s(own, sizeof(own), _TRUNCATE, "%s%s", kCharmPrefix, section);
+        strcpy_s(section, own);
+    }
     // A model change re-applies only what differs; the shader on disk is
     // watched by WeaponFX itself.
     const bool sameSection = strcmp(section, st.appliedSection) == 0;
@@ -234,6 +281,8 @@ int TargetOf(const char* section) {
     if (!_stricmp(section, kDefaultOf[WeaponFx::kHands])) return WeaponFx::kHands;
     if (!_stricmp(section, kDefaultOf[WeaponFx::kSleeves])) return WeaponFx::kSleeves;
     if (!_stricmp(section, kDefaultOf[WeaponFx::kAttach])) return WeaponFx::kAttach;
+    if (!_stricmp(section, kDefaultOf[WeaponFx::kCharm]) || !_strnicmp(section, kCharmPrefix, sizeof(kCharmPrefix) - 1))
+        return WeaponFx::kCharm;
     return kWeapon;
 }
 
@@ -308,8 +357,13 @@ bool WriteKeys(const char* section, const char* const* keys, const char* const* 
 void CurrentSection(int target, char* out, unsigned cap) {
     if (!out || !cap) return;
     char model[kPath];
-    Engine::Model(target, model, sizeof(model), nullptr);
+    Engine::Model(target == WeaponFx::kCharm ? kWeapon : target, model, sizeof(model), nullptr);
     SectionOf(model, out, cap);
+    if (target == WeaponFx::kCharm && out[0]) {
+        char own[kPath];
+        _snprintf_s(own, sizeof(own), _TRUNCATE, "%s%s", kCharmPrefix, out);
+        strncpy_s(out, cap, own, _TRUNCATE);
+    }
 }
 
 void Invalidate() { g_Force.store(true); }

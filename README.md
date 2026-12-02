@@ -1,11 +1,13 @@
 # WeaponFX for Nixware
 
-Custom HLSL pixel shaders on your own weapon and gloves in CS2, loaded as a
-[Nixware](https://nixware.cc) Lua script.
+Custom HLSL pixel shaders on your own weapon, charm, gloves, hands, sleeves and
+third-person attachments in CS2, loaded as a [Nixware](https://nixware.cc) Lua script.
+Separate T and CT profiles, per-weapon settings, and built-in engine chams for the
+charm and attachments.
 
-Shaders included: `blackhole`, `chrome`, `cybergrid`, `galaxy`, `hologram`,
-`holo_foil`, `its_raining`, `lava`, `lightning`, `liquid_glass`, `liquid_gold`,
-`plasma`, `prism_crystal`, `snow_is_falling`.
+Shaders included: `blackhole`, `chrome`, `cybergrid`, `edge_glow`, `galaxy`, `hologram`,
+`holo_foil`, `its_raining`, `lava`, `lightning`, `liquid_glass`,
+`liquid_gold`, `plasma`, `prism_crystal`, `snow_is_falling`.
 Your own `.hlsl` files dropped into the `shaders` folder are picked up on
 script load.
 
@@ -34,9 +36,12 @@ or reworked. The original license and copyright notice are kept in
 
 3. Start CS2 offline (`-insecure`, a local or private server).
 4. In Nixware open **Scripts → Library** and load **WeaponFX**.
-5. A **`</> WeaponFX`** tab appears in the menu. Use the tab selector to pick
-   Weapon, Gloves, Hands or Sleeves, then choose a shader for it. The Home tab
-   checks whether your `WeaponFX.dll` is the latest release.
+5. A **`</> WeaponFX`** tab appears in the menu with sub-tabs: Home, Weapon,
+   Gloves, Hands, Sleeves, Attachments. Pick a shader on each; the **T | CT**
+   switch at the top picks which side's profile you edit. Home checks whether
+   your `WeaponFX.dll` is the latest release and has a **Use classic layout**
+   button (one tab with a tab selector) if the sub-tabs do not suit you or your
+   Nixware build.
 
 Settings are saved to `C:\nix\scripts\WeaponFX\weaponfx.ini`.
 

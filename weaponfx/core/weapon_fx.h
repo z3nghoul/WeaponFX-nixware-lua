@@ -38,8 +38,10 @@ using LogFn = void (*)(const char* line);
 // holstered pistol, the weapon on the back and in the hand) in the world view. It has no
 // marker of its own: its items carry the weapon's marker, and the draws made inside the
 // third-person flag (SetThirdPerson) are told apart by that.
-enum Target : int { kNone = -1, kWeapon = 0, kGloves = 1, kHands = 2, kSleeves = 3, kAttach = 4 };
-constexpr int kTargets = 5;
+// kCharm: the charm (keychain) hung on the weapon in hands - a weapon-shader item of its own,
+// with a marker of its own (a pair of textures, like kAttach), drawn like the weapon.
+enum Target : int { kNone = -1, kWeapon = 0, kGloves = 1, kHands = 2, kSleeves = 3, kAttach = 4, kCharm = 5 };
+constexpr int kTargets = 6;
 
 // Our constant buffer's register. The engine's weapon PS uses b0..b5; the
 // top slot is the one least likely to collide with a future combo. Restored
@@ -68,6 +70,24 @@ void Shutdown();
 // shader and logs the compiler's message. nullptr or "" = off.
 // `path` is UTF-8, as every path here.
 bool Load(int target, const char* path);
+// Asks for `path` (absolute, as Load gets it) to be compiled in the background and kept, so a later Load of
+// it (a weapon swap to a shader of its own) costs nothing. Any thread; a file that does not compile is
+// left for Load to report.
+void Precompile(const char* path);
+#ifndef WFX_PUBLIC
+// The host's counter of `target`'s model (the weapon in hands, the gloves), once a frame: when
+// it changes, that target's skin colour is worked out anew (only while SkinCapture is on).
+void SetModelSerial(int target, unsigned serial);
+// The skin logger script: on, the main colour of each target's skin is worked out (a target is
+// looked at only while one of our shaders draws it); off, none of it costs anything.
+void SkinCapture(bool on);
+// `target`'s skin colour as last worked out: true when known. `serial` is the model it belongs
+// to (SetModelSerial), `maps` how many colour maps it came from.
+bool SkinToneOf(int target, float* rgb, unsigned* serial, int* maps);
+#endif
+// The warm-up's progress: files of the current batch finished and queued in all, and the one
+// compiling now (empty between files). Returns how many are left (0: idle).
+int PrewarmProgress(int* done, int* total, char* name, unsigned cap);
 bool Active();               // any target has a shader
 bool Active(int target);
 bool ReadsScene(int target); // whether `target`'s shader samples g_fxScene

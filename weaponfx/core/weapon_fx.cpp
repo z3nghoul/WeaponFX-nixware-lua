@@ -80,7 +80,7 @@ struct Program {
     std::atomic<uint32_t> draws{0}, compiles{0}, failures{0};
 };
 Program g_Prog[kTargets];
-const char* const kTargetName[kTargets] = { "weapon", "gloves", "hands", "sleeves", "attachments" };
+const char* const kTargetName[kTargets] = { "weapon", "gloves", "hands", "sleeves", "attachments", "charm" };
 
 bool ValidTarget(int t) { return t >= 0 && t < kTargets; }
 // The shared machinery runs while any target has a shader; a copy is made
@@ -149,6 +149,797 @@ CopySlot g_DepthSlots[kCopySlots];
 // read as the run start.
 CopySlot g_DbgDepthSlots[kCopySlots];
 CopySlot g_DbgSceneSlots[kCopySlots];
+#ifndef WFX_PUBLIC
+// Skin colour, for the skin logger script only (WfxSkinCapture / WfxGetSkinTone; not in the
+// public build, never fed to a shader). Off until the script asks for it: then every engine
+// draw in the viewmodel run is looked at: the colour map
+// it binds (an sRGB 2D map, the largest one bound; t14 on the weapon shader of build 2026-11-25)
+// is remembered for its mesh (vertex buffer and draw arguments: the buffers are shared between
+// meshes). Our overlay draw of a mesh comes right after the engine's own draw of it, and tells
+// whose mesh it is (the weapon's, the gloves'). A target's set is every largest colour map drawn
+// for it since its model came, in a fixed order (not the order the draws happened in). For each
+// map the GPU makes a hue histogram once (every texel of a fixed mip about 64 wide, never a mip
+// the game has not streamed in yet), read back a few frames later without a stall; the CPU adds
+// the set's histograms up and takes the fullest hue. A histogram is made again only when the map
+// itself changes (size, mips, the streamed-in mip) and once as a check, so the same skin gives the
+// same colour wherever the player looks. Histograms are kept per colour map, so a weapon seen
+// before has its colour from the first frame.
+constexpr int kSkinMeshes = 48;
+constexpr int kSkinSet = 8;                // colour maps a target's colour is worked out from
+constexpr uint32_t kSkinGather = 2;
+constexpr uint32_t kSkinRepick = 30;       // frames between looks for maps drawn since the lock
+constexpr uint32_t kToneReadDelay = 2;     // frames before the readback is tried
+constexpr uint32_t kToneRecheck = 150;     // a map's histogram is made once more this long after
+uint64_t g_CurMesh = 0;                    // DrawInner: the mesh of the draw in flight
+
+// 0 for a draw without arguments (Draw, DrawIndexed, indirect): its key would be the vertex buffer
+// alone, and the buffers are pools shared with the world - such a key matched world draws, and the
+// colour followed whatever the camera looked at (2026-11-26).
+uint64_t MeshKey(const void* vb, const DrawIndexedArgs* a) {
+    if (!vb || !a) return 0;
+    uint64_t k = (uint64_t)(uintptr_t)vb;
+    k ^= (uint64_t)a->indexCount * 0x9E3779B97F4A7C15ull ^ ((uint64_t)a->startIndex << 21) ^ ((uint64_t)(uint32_t)a->baseVertex << 42);
+    return k;
+}
+
+// tick: when last noted (the least recent slot goes first); seen: the game frame of that;
+// target: whose mesh our draws said it is (-1 not yet); area: the map's size.
+// prevSeen: the frame it was drawn in before `seen` (a map drawn in one frame only is not trusted yet).
+struct SkinMap { uint64_t mesh; ID3D11ShaderResourceView* srv; uint32_t tick, seen, prevSeen; int target; UINT area; int slot; };
+SkinMap g_SkinMap[kSkinMeshes] = {};
+struct SkinLock {
+    ID3D11ShaderResourceView* srv[kSkinSet] = {};   // sorted, referenced
+    int n = 0;
+    bool locked = false;
+    unsigned serial = ~0u;   // the model the set belongs to
+    uint32_t since = 0;      // the frame that model came
+    uint32_t lastPick = 0;   // the frame the set was last looked for
+    uint32_t lastFrame = ~0u;// the frame the work below was last done (once a frame, not per draw)
+    float tone[4] = {};      // the colour, w 1 when known
+    int peak = -1;           // the hue bin the colour came from (kToneBins: none)
+};
+SkinLock g_SkinLock[kTargets];
+std::atomic<unsigned> g_ModelSerial[kTargets] = {};   // SetModelSerial, from the host
+std::atomic<bool> g_SkinCapture{false};                // SkinCapture: the logger script is running
+// What SkinTone worked out, for SkinToneOf on the script's thread.
+struct SkinShown { float rgb[3]; bool known; unsigned serial; int maps; };
+SkinShown g_SkinShown[kTargets] = {};
+SRWLOCK g_SkinShownLock = SRWLOCK_INIT;
+
+// Hue histograms by colour map (referenced, so the key stays that map). 36 hue bins of 10 degrees
+// and one neutral bin (white, grey); each bin holds the sum of colour * weight and the weight.
+constexpr int kToneBins = 37;
+constexpr int kNeutralBin = 36;
+constexpr int kMapTones = 32;
+// What a map's histogram was made from: when any of it changes, the histogram is made again.
+struct MapSig { UINT w, h, mips, most, srvMips; float minLod; };
+struct MapTone {
+    ID3D11ShaderResourceView* key;
+    MapSig sig;
+    float hist[kToneBins][4];
+    float area;               // the map's size, in 1024x1024s (a bigger map counts for more)
+    bool ready;               // hist holds a histogram (maybe of an older sig while stale)
+    bool stale;               // the sig changed: made again when there is room
+    bool pending;             // the GPU pass ran, the readback is due
+    uint32_t pendingFrame, doneFrame;
+    int passes;               // histograms read back for this sig
+    UINT mip;                 // the mip the histogram was made of (relative to the view)
+    uint32_t tick;
+    ID3D11Texture2D* staging;
+};
+MapTone g_MapTone[kMapTones] = {};
+uint32_t g_MapToneTick = 0;   // MapTone::tick: when a map was last used (the least recent goes first)
+
+bool IsColourMapFormat(DXGI_FORMAT f) {
+    return f == DXGI_FORMAT_BC7_UNORM_SRGB || f == DXGI_FORMAT_BC1_UNORM_SRGB || f == DXGI_FORMAT_BC3_UNORM_SRGB ||
+           f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+}
+
+SkinMap* SkinSlotFor(uint64_t mesh, bool make) {
+    for (SkinMap& m : g_SkinMap)
+        if (m.srv && m.mesh == mesh) return &m;
+    if (!make) return nullptr;
+    SkinMap* slot = &g_SkinMap[0];
+    for (SkinMap& m : g_SkinMap) {
+        if (!m.srv) { slot = &m; break; }
+        if (m.tick < slot->tick) slot = &m;
+    }
+    if (slot->srv) slot->srv->Release();
+    *slot = SkinMap{};
+    slot->target = -1;   // another mesh in this slot
+    return slot;
+}
+
+// An engine draw in the viewmodel run: remember its colour map for its mesh.
+void NoteSkinMap(ID3D11DeviceContext* c, uint64_t mesh, uint32_t frame, int target) {
+    if (!mesh) return;
+    // Where each shader keeps its material's maps (build 2026-11-25): the weapon shader in t0..t15
+    // (its colour map is t14), the character shader (gloves, hands, sleeves) in t16..t47 (t18).
+    // Only that range is looked at: the slots outside it hold the frame's own textures (lighting,
+    // the sky...), which change with where the camera looks and must never give the colour.
+    constexpr UINT kScan = 48;
+    const bool weaponShader = target == kWeapon || target == kCharm;
+    const int from = weaponShader ? 0 : 16;
+    const int to = weaponShader ? 16 : (int)kScan;
+    ID3D11ShaderResourceView* sv[kScan] = {};
+    c->PSGetShaderResources(0, kScan, sv);
+    // The FIRST colour map in the range, not the largest: a material declares its colour map first
+    // (t14 weapon, t18 gloves, t19 hands), and a larger sRGB map further on (seen in t31 of the
+    // hands, 1024x1024, made anew as the player walked about) is not the skin (2026-11-26).
+    ID3D11ShaderResourceView* best = nullptr;
+    UINT bestArea = 0;
+    int bestSlot = -1;
+    uint64_t srgbSlots = 0;   // every slot holding a colour map, for the log
+    for (int i = from; i < to; ++i) {
+        ID3D11ShaderResourceView* v = sv[i];
+        if (!v) continue;
+        D3D11_SHADER_RESOURCE_VIEW_DESC vd = {};
+        v->GetDesc(&vd);
+        if (vd.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D) continue;
+        ID3D11Resource* r = nullptr;
+        v->GetResource(&r);
+        ID3D11Texture2D* t2 = nullptr;
+        D3D11_TEXTURE2D_DESC td = {};
+        if (r && SUCCEEDED(r->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&t2)) && t2) {
+            t2->GetDesc(&td);
+            t2->Release();
+        }
+        if (r) r->Release();
+        if (!IsColourMapFormat(vd.Format)) continue;
+        // A texture the game renders into is never the skin's: the SSG's scope lens binds the scope
+        // picture (960x540, one mip) as its colour map, and it outweighed the real one (2026-11-26).
+        if (td.BindFlags & D3D11_BIND_RENDER_TARGET) continue;
+        srgbSlots |= 1ull << i;
+        if (!best) { bestArea = td.Width * td.Height; best = v; bestSlot = i; }
+    }
+    static uint64_t s_loggedSlots[kTargets] = {};
+    if (g_Log && ValidTarget(target) && srgbSlots != s_loggedSlots[target]) {
+        s_loggedSlots[target] = srgbSlots;
+        char line[160];
+        _snprintf_s(line, sizeof(line), _TRUNCATE, "WeaponFX: colour maps of target %d in slots 0x%016llx, taken t%d (%u texels)",
+                    target, (unsigned long long)srgbSlots, bestSlot, bestArea);
+        g_Log(line);
+    }
+    if (best) {
+        static uint32_t s_tick = 0;
+        SkinMap* slot = SkinSlotFor(mesh, true);
+        if (slot->srv != best) {
+            best->AddRef();
+            if (slot->srv) slot->srv->Release();
+            slot->srv = best;
+        }
+        slot->mesh = mesh;
+        slot->tick = ++s_tick;
+        if (slot->seen != frame) {
+            slot->prevSeen = slot->seen;
+            slot->seen = frame;
+        }
+        slot->area = bestArea;
+        slot->target = target;
+        slot->slot = bestSlot;
+    }
+    for (ID3D11ShaderResourceView* v : sv)
+        if (v) v->Release();
+}
+
+// Meshes our overlay draws were made of, with their target: the engine's own draw of one of them
+// (in any later frame) is where that target's colour map is taken from.
+constexpr int kOverlayMeshes = 64;
+struct OverlayMesh { uint64_t mesh; int target; };
+OverlayMesh g_OverlayMesh[kOverlayMeshes] = {};
+int g_OverlayMeshNext = 0;
+
+int OverlayTargetOf(uint64_t mesh) {
+    for (const OverlayMesh& o : g_OverlayMesh)
+        if (o.mesh == mesh) return o.target;
+    return -1;
+}
+
+// Our draw of a mesh: it is `target`'s.
+void LinkSkinMap(uint64_t mesh, int target) {
+    if (!mesh) return;
+    bool known = false;
+    for (OverlayMesh& o : g_OverlayMesh)
+        if (o.mesh == mesh) { o.target = target; known = true; break; }
+    if (!known) {
+        g_OverlayMesh[g_OverlayMeshNext] = { mesh, target };
+        g_OverlayMeshNext = (g_OverlayMeshNext + 1) % kOverlayMeshes;
+    }
+    if (SkinMap* m = SkinSlotFor(mesh, false)) m->target = target;
+}
+
+void UnlockSkin(SkinLock& l) {
+    for (ID3D11ShaderResourceView*& v : l.srv)
+        if (v) { v->Release(); v = nullptr; }
+    l.n = 0;
+    l.locked = false;
+    l.lastFrame = ~0u;
+    l.peak = -1;
+    l.tone[0] = l.tone[1] = l.tone[2] = l.tone[3] = 0.0f;
+}
+
+MapTone* MapToneFor(ID3D11ShaderResourceView* key, bool make) {
+    if (!key) return nullptr;
+    for (MapTone& m : g_MapTone)
+        if (m.key == key) return &m;
+    if (!make) return nullptr;
+    MapTone* slot = &g_MapTone[0];
+    for (MapTone& m : g_MapTone) {
+        if (!m.key) { slot = &m; break; }
+        if (m.pending) continue;   // its readback is still due: not this one
+        if (slot->pending || m.tick < slot->tick) slot = &m;
+    }
+    if (slot->pending) return nullptr;   // every slot waits for a readback: next frame
+    ID3D11Texture2D* staging = slot->staging;   // the same size for every map: kept
+    if (slot->key) slot->key->Release();
+    *slot = MapTone{};
+    slot->staging = staging;
+    slot->tick = ++g_MapToneTick;   // not 0: a new map is not the next one pushed out
+    key->AddRef();
+    slot->key = key;
+    return slot;
+}
+
+bool MapSigOf(ID3D11DeviceContext* c, ID3D11ShaderResourceView* v, MapSig& s) {
+    s = MapSig{};
+    D3D11_SHADER_RESOURCE_VIEW_DESC vd = {};
+    v->GetDesc(&vd);
+    if (vd.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D) return false;
+    ID3D11Resource* r = nullptr;
+    v->GetResource(&r);
+    if (!r) return false;
+    ID3D11Texture2D* t2 = nullptr;
+    D3D11_TEXTURE2D_DESC td = {};
+    const bool ok = SUCCEEDED(r->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&t2)) && t2;
+    if (ok) {
+        t2->GetDesc(&td);
+        t2->Release();
+        // The mips the game has streamed in so far: the ones below this are not to be read.
+        s.minLod = c->GetResourceMinLOD(r);
+    }
+    r->Release();
+    if (!ok || !td.Width || !td.Height || !td.MipLevels) return false;
+    s.w = td.Width;
+    s.h = td.Height;
+    s.mips = td.MipLevels;
+    s.most = vd.Texture2D.MostDetailedMip;
+    if (s.most >= s.mips) return false;
+    s.srvMips = vd.Texture2D.MipLevels == (UINT)-1 ? s.mips - s.most : vd.Texture2D.MipLevels;
+    if (s.most + s.srvMips > s.mips) s.srvMips = s.mips - s.most;
+    return s.srvMips > 0;
+}
+
+bool SameSig(const MapSig& a, const MapSig& b) {
+    return a.w == b.w && a.h == b.h && a.mips == b.mips && a.most == b.most && a.srvMips == b.srvMips && a.minLod == b.minLod;
+}
+
+// The mip a histogram is made of, relative to the view: the first one no wider than 64, but never
+// one finer than the game has streamed in.
+UINT ToneMip(const MapSig& s) {
+    UINT m = 0;
+    while (m + 1 < s.srvMips && ((s.w > s.h ? s.w : s.h) >> (s.most + m)) > 64) ++m;
+    const float minRel = s.minLod - (float)s.most;
+    if (minRel > (float)m) m = (UINT)ceilf(minRel);
+    if (m >= s.srvMips) m = s.srvMips - 1;
+    return m;
+}
+
+// The GPU side: one pixel per bin, each going over every texel of the mip (at most 64x64 of them;
+// a coarser grid when the map has no such mip) and adding up the ones that fall into its bin.
+const char kToneHlsl[] = R"(
+Texture2D g_map : register(t0);
+cbuffer ToneArgs : register(b0) { uint g_mip; uint3 g_pad; };
+float4 VSMain(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+// A texel's bin: by its hue (36 bins of 10 degrees) or, with little colour, the neutral bin 36;
+// its weight is its brightness (dark grey does not count; dark colour does, from a lower brightness).
+float4 PSMain(float4 pos : SV_Position) : SV_Target {
+    uint bin = (uint)pos.x;
+    uint w, h, mips;
+    g_map.GetDimensions(g_mip, w, h, mips);
+    uint step = max(1u, (max(w, h) + 63u) / 64u);
+    float4 acc = 0.0;
+    for (uint y = 0; y < h; y += step) {
+        for (uint x = 0; x < w; x += step) {
+            float3 c = g_map.Load(int3(x, y, g_mip)).rgb;
+            float hi = max(c.r, max(c.g, c.b));
+            float lo = min(c.r, min(c.g, c.b));
+            float sat = hi > 1e-4 ? (hi - lo) / hi : 0.0;
+            // Dark paint still counts when it has colour (a deep blue is 0.2 bright); grey only when lit.
+            float v = sat > 0.3 ? smoothstep(0.03, 0.2, hi) : smoothstep(0.08, 0.35, hi);
+            uint b = 36u;
+            if (sat > 0.3) {
+                float d = hi - lo;
+                float hue = hi == c.r ? (c.g - c.b) / d : (hi == c.g ? 2.0 + (c.b - c.r) / d : 4.0 + (c.r - c.g) / d);
+                b = min((uint)floor(frac(hue / 6.0 + 1.0) * 36.0), 35u);
+            }
+            if (b == bin) acc += float4(c * v, v);
+        }
+    }
+    return acc;
+}
+)";
+
+ID3D11VertexShader* g_ToneVs = nullptr;
+ID3D11PixelShader* g_TonePs = nullptr;
+ID3D11Texture2D* g_ToneTex = nullptr;
+ID3D11RenderTargetView* g_ToneRtv = nullptr;
+ID3D11Buffer* g_ToneCb = nullptr;
+ID3D11RasterizerState* g_ToneRs = nullptr;
+ID3D11DepthStencilState* g_ToneDss = nullptr;
+bool g_ToneBroken = false;
+uint32_t g_ToneLastPass = ~0u;   // the frame the last histogram pass ran (one a frame)
+
+void ToneRelease() {
+    for (MapTone& m : g_MapTone) {
+        if (m.key) m.key->Release();
+        if (m.staging) m.staging->Release();
+        m = MapTone{};
+    }
+    if (g_ToneVs) { g_ToneVs->Release(); g_ToneVs = nullptr; }
+    if (g_TonePs) { g_TonePs->Release(); g_TonePs = nullptr; }
+    if (g_ToneRtv) { g_ToneRtv->Release(); g_ToneRtv = nullptr; }
+    if (g_ToneTex) { g_ToneTex->Release(); g_ToneTex = nullptr; }
+    if (g_ToneCb) { g_ToneCb->Release(); g_ToneCb = nullptr; }
+    if (g_ToneRs) { g_ToneRs->Release(); g_ToneRs = nullptr; }
+    if (g_ToneDss) { g_ToneDss->Release(); g_ToneDss = nullptr; }
+    g_ToneBroken = false;
+    g_ToneLastPass = ~0u;
+}
+
+bool ToneStatic() {
+    if (g_ToneVs && g_TonePs && g_ToneRtv && g_ToneCb && g_ToneRs && g_ToneDss) return true;
+    if (g_ToneBroken || !g_Dev || !g_Compile) return false;
+    bool ok = true;
+    const char* entry[2] = { "VSMain", "PSMain" };
+    const char* prof[2] = { "vs_5_0", "ps_5_0" };
+    for (int i = 0; i < 2 && ok; ++i) {
+        ID3DBlob* code = nullptr;
+        ID3DBlob* err = nullptr;
+        const HRESULT hr = g_Compile(kToneHlsl, sizeof(kToneHlsl) - 1, "skin tone", nullptr, nullptr, entry[i], prof[i],
+                                     D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
+        if (FAILED(hr) || !code) {
+            if (g_Log) g_Log("WeaponFX: skin tone - shader did not compile");
+            ok = false;
+        } else if (i == 0) {
+            ok = SUCCEEDED(g_Dev->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_ToneVs));
+        } else {
+            ok = SUCCEEDED(g_Dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_TonePs));
+        }
+        if (code) code->Release();
+        if (err) err->Release();
+    }
+    if (ok) {
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = kToneBins;
+        td.Height = 1;
+        td.MipLevels = td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        ok = SUCCEEDED(g_Dev->CreateTexture2D(&td, nullptr, &g_ToneTex)) &&
+             SUCCEEDED(g_Dev->CreateRenderTargetView(g_ToneTex, nullptr, &g_ToneRtv));
+    }
+    if (ok) {
+        D3D11_BUFFER_DESC bd = {};
+        bd.ByteWidth = 16;
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        ok = SUCCEEDED(g_Dev->CreateBuffer(&bd, nullptr, &g_ToneCb));
+    }
+    if (ok) {
+        D3D11_RASTERIZER_DESC rd = {};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.DepthClipEnable = TRUE;
+        ok = SUCCEEDED(g_Dev->CreateRasterizerState(&rd, &g_ToneRs));
+    }
+    if (ok) {
+        D3D11_DEPTH_STENCIL_DESC dd = {};
+        dd.DepthEnable = FALSE;
+        dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+        dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+        ok = SUCCEEDED(g_Dev->CreateDepthStencilState(&dd, &g_ToneDss));
+    }
+    if (!ok) {
+        ToneRelease();
+        g_ToneBroken = true;
+    }
+    return ok;
+}
+
+bool g_ToneInside = false;   // our own draw: the draw hooks pass it through (see Draw)
+
+// Makes `m`'s histogram on the GPU and copies it for readback. All state it touches is put back
+// as it was.
+bool ToneHist(ID3D11DeviceContext* c, MapTone& m, uint32_t frame) {
+    if (!ToneStatic()) return false;
+    if (!m.staging) {
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = kToneBins;
+        td.Height = 1;
+        td.MipLevels = td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_STAGING;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(g_Dev->CreateTexture2D(&td, nullptr, &m.staging))) return false;
+    }
+    const UINT mip = ToneMip(m.sig);
+    const UINT args[4] = { mip, 0, 0, 0 };
+    c->UpdateSubresource(g_ToneCb, 0, nullptr, args, 0, 0);
+
+    ID3D11RenderTargetView* sRtv[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+    ID3D11DepthStencilView* sDsv = nullptr;
+    D3D11_VIEWPORT sVp[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    UINT sNvp = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    ID3D11VertexShader* sVs = nullptr;
+    ID3D11PixelShader* sPs = nullptr;
+    ID3D11GeometryShader* sGs = nullptr;
+    ID3D11HullShader* sHs = nullptr;
+    ID3D11DomainShader* sDs = nullptr;
+    ID3D11InputLayout* sIl = nullptr;
+    D3D11_PRIMITIVE_TOPOLOGY sTopo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    ID3D11BlendState* sBs = nullptr;
+    float sBf[4] = {};
+    UINT sSm = 0, sRef = 0;
+    ID3D11DepthStencilState* sDss = nullptr;
+    ID3D11RasterizerState* sRs = nullptr;
+    ID3D11ShaderResourceView* sSrv = nullptr;
+    ID3D11Buffer* sCb = nullptr;
+    c->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, sRtv, &sDsv);
+    c->RSGetViewports(&sNvp, sVp);
+    c->VSGetShader(&sVs, nullptr, nullptr);
+    c->PSGetShader(&sPs, nullptr, nullptr);
+    c->GSGetShader(&sGs, nullptr, nullptr);
+    c->HSGetShader(&sHs, nullptr, nullptr);
+    c->DSGetShader(&sDs, nullptr, nullptr);
+    c->IAGetInputLayout(&sIl);
+    c->IAGetPrimitiveTopology(&sTopo);
+    c->OMGetBlendState(&sBs, sBf, &sSm);
+    c->OMGetDepthStencilState(&sDss, &sRef);
+    c->RSGetState(&sRs);
+    c->PSGetShaderResources(0, 1, &sSrv);
+    c->PSGetConstantBuffers(0, 1, &sCb);
+
+    c->OMSetRenderTargets(1, &g_ToneRtv, nullptr);
+    D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)kToneBins, 1.0f, 0.0f, 1.0f };
+    c->RSSetViewports(1, &vp);
+    c->VSSetShader(g_ToneVs, nullptr, 0);
+    c->PSSetShader(g_TonePs, nullptr, 0);
+    c->GSSetShader(nullptr, nullptr, 0);
+    c->HSSetShader(nullptr, nullptr, 0);
+    c->DSSetShader(nullptr, nullptr, 0);
+    c->IASetInputLayout(nullptr);
+    c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+    c->OMSetDepthStencilState(g_ToneDss, 0);
+    c->RSSetState(g_ToneRs);
+    c->PSSetShaderResources(0, 1, &m.key);
+    c->PSSetConstantBuffers(0, 1, &g_ToneCb);
+    g_ToneInside = true;
+    c->Draw(3, 0);
+    g_ToneInside = false;
+    c->CopyResource(m.staging, g_ToneTex);
+    m.pending = true;
+    m.pendingFrame = frame;
+    m.mip = mip;
+    g_ToneLastPass = frame;
+
+    c->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, sRtv, sDsv);
+    if (sNvp) c->RSSetViewports(sNvp, sVp);
+    c->VSSetShader(sVs, nullptr, 0);
+    c->PSSetShader(sPs, nullptr, 0);
+    c->GSSetShader(sGs, nullptr, 0);
+    c->HSSetShader(sHs, nullptr, 0);
+    c->DSSetShader(sDs, nullptr, 0);
+    c->IASetInputLayout(sIl);
+    c->IASetPrimitiveTopology(sTopo);
+    c->OMSetBlendState(sBs, sBf, sSm);
+    c->OMSetDepthStencilState(sDss, sRef);
+    c->RSSetState(sRs);
+    c->PSSetShaderResources(0, 1, &sSrv);
+    c->PSSetConstantBuffers(0, 1, &sCb);
+    for (ID3D11RenderTargetView* v : sRtv) if (v) v->Release();
+    if (sDsv) sDsv->Release();
+    if (sVs) sVs->Release();
+    if (sPs) sPs->Release();
+    if (sGs) sGs->Release();
+    if (sHs) sHs->Release();
+    if (sDs) sDs->Release();
+    if (sIl) sIl->Release();
+    if (sBs) sBs->Release();
+    if (sDss) sDss->Release();
+    if (sRs) sRs->Release();
+    if (sSrv) sSrv->Release();
+    if (sCb) sCb->Release();
+    return true;
+}
+
+// The readback, when due: never waits for the GPU (DO_NOT_WAIT), tried again next time if busy.
+void ToneHistRead(ID3D11DeviceContext* c, MapTone& m, uint32_t frame) {
+    if (!m.pending || !m.staging) return;
+    if (frame - m.pendingFrame < kToneReadDelay) return;
+    D3D11_MAPPED_SUBRESOURCE mp = {};
+    const HRESULT hr = c->Map(m.staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mp);
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return;
+    m.pending = false;
+    if (FAILED(hr) || !mp.pData) return;
+    const float* v = (const float*)mp.pData;
+    for (int b = 0; b < kToneBins; ++b)
+        for (int k = 0; k < 4; ++k) m.hist[b][k] = v[b * 4 + k];
+    c->Unmap(m.staging, 0);
+    m.ready = true;
+    if (m.passes++ == 0) m.doneFrame = frame;
+}
+
+// `target`'s set: its largest colour maps (every map of the largest size) among the meshes noted
+// from `since` on, sorted, at most kSkinSet - which draws came first does not matter. `strict`:
+// only meshes drawn in two frames since then. At a swap the next weapon is drawn a frame before
+// its model is known, and its map joined the old one's set for that frame (2026-11-26: the AWP's
+// last colour mixed with the knife's or the USP's); a set already made takes no map that new.
+int PickSkinSet(int target, uint32_t since, ID3D11ShaderResourceView** set, bool strict) {
+    auto ok = [&](const SkinMap& m) {
+        if (!m.srv || m.target != target || (int32_t)(m.seen - since) < 0) return false;
+        return !strict || (m.prevSeen != m.seen && (int32_t)(m.prevSeen - since) >= 0);
+    };
+    UINT top = 0;
+    for (const SkinMap& m : g_SkinMap)
+        if (ok(m) && m.area > top) top = m.area;
+    if (!top) return 0;
+    ID3D11ShaderResourceView* all[kSkinMeshes];
+    int n = 0;
+    for (const SkinMap& m : g_SkinMap) {
+        if (!ok(m) || m.area != top) continue;
+        bool dup = false;
+        for (int k = 0; k < n && !dup; ++k) dup = all[k] == m.srv;
+        if (!dup) all[n++] = m.srv;
+    }
+    for (int i = 1; i < n; ++i)
+        for (int j = i; j > 0 && (uintptr_t)all[j] < (uintptr_t)all[j - 1]; --j) {
+            ID3D11ShaderResourceView* t = all[j]; all[j] = all[j - 1]; all[j - 1] = t;
+        }
+    if (n > kSkinSet) n = kSkinSet;
+    for (int k = 0; k < n; ++k) set[k] = all[k];
+    return n;
+}
+
+void AdoptSkinSet(SkinLock& l, ID3D11ShaderResourceView* const* set, int n) {
+    bool same = n == l.n;
+    for (int k = 0; k < n && same; ++k) same = set[k] == l.srv[k];
+    if (same) return;
+    for (int k = 0; k < n; ++k) set[k]->AddRef();
+    for (int k = 0; k < l.n; ++k) l.srv[k]->Release();
+    for (int k = 0; k < kSkinSet; ++k) l.srv[k] = k < n ? set[k] : nullptr;
+    l.n = n;
+}
+
+// Looks at the set's maps again: a map that changed (streamed in further, made anew) gets its
+// histogram made again.
+void RefreshSigs(ID3D11DeviceContext* c, SkinLock& l) {
+    for (int k = 0; k < l.n; ++k) {
+        MapTone* m = MapToneFor(l.srv[k], true);
+        if (!m) continue;
+        m->tick = ++g_MapToneTick;
+        MapSig s;
+        if (!MapSigOf(c, l.srv[k], s)) continue;
+        if (!m->ready && !m->pending && !m->passes) {   // new: no histogram of anything yet
+            m->sig = s;
+            m->area = (float)s.w * (float)s.h / (1024.0f * 1024.0f);
+            continue;
+        }
+        if (!SameSig(s, m->sig)) {
+            m->sig = s;
+            m->area = (float)s.w * (float)s.h / (1024.0f * 1024.0f);
+            m->stale = true;
+            m->passes = 0;
+        }
+    }
+}
+
+// At most one histogram pass a frame, for the first map of the set that needs one.
+void ScheduleHists(ID3D11DeviceContext* c, SkinLock& l, uint32_t frame) {
+    if (g_ToneLastPass == frame) return;
+    for (int k = 0; k < l.n; ++k) {
+        MapTone* m = MapToneFor(l.srv[k], false);
+        if (!m || m->pending || !m->sig.w) continue;
+        const bool due = !m->ready || m->stale || (m->passes == 1 && frame - m->doneFrame >= kToneRecheck);
+        if (!due) continue;
+        if (ToneHist(c, *m, frame)) m->stale = false;
+        m->tick = ++g_MapToneTick;
+        return;
+    }
+}
+
+// The set's colour from its maps' histograms: 1 a colour, 0 the maps have none, -1 not every map
+// has a histogram yet. A hue counts with its two neighbours on each side (50 degrees, close to a
+// colour as the eye sees it); the fullest hue wins (grey only for a skin with next to no colour). No memory of an earlier winner: the colour then
+// depended on which map came first (an AWP whose skin was still being made kept the green of its
+// other material on the next deploy, 2026-11-26) - the same set always gives the same colour.
+int CombineTone(SkinLock& l, float* rgb, int* peakOut) {
+    if (!l.n) return -1;
+    double h[kToneBins][4] = {};
+    for (int k = 0; k < l.n; ++k) {
+        const MapTone* m = MapToneFor(l.srv[k], false);
+        if (m && !m->sig.w && !m->ready) continue;   // a view it cannot read: left out
+        if (!m || !m->ready) return -1;
+        const double a = m->area > 0.0f ? m->area : 1.0;
+        for (int b = 0; b < kToneBins; ++b)
+            for (int j = 0; j < 4; ++j) h[b][j] += (double)m->hist[b][j] * a;
+    }
+    double s[kToneBins] = {};
+    for (int b = 0; b < kNeutralBin; ++b)
+        for (int d = -2; d <= 2; ++d) s[b] += h[(b + d + kNeutralBin) % kNeutralBin][3];
+    s[kNeutralBin] = h[kNeutralBin][3];
+    // Colour before grey: a skin's texture holds the whole model's layout, and its unpainted metal
+    // and plastic (grey) often outweigh the paint (AWP Medusa: grey 700 against blue 120). The
+    // fullest hue wins whenever coloured texels are at least kChromaShare of the weight; grey only
+    // when the skin has next to no colour (P250 Sand Dune-like: 4%).
+    constexpr double kChromaShare = 0.12;
+    double total = 0.0;
+    for (int b = 0; b < kToneBins; ++b) total += h[b][3];
+    if (total <= 1e-6) return 0;
+    const double chroma = total - h[kNeutralBin][3];
+    int best = kNeutralBin;
+    if (chroma >= kChromaShare * total) {
+        best = 0;
+        for (int b = 1; b < kNeutralBin; ++b)
+            if (s[b] > s[best]) best = b;
+    }
+    if (s[best] <= 1e-6) return 0;
+    double sum[4] = {};
+    if (best == kNeutralBin) {
+        for (int j = 0; j < 4; ++j) sum[j] = h[kNeutralBin][j];
+    } else {
+        for (int d = -2; d <= 2; ++d)
+            for (int j = 0; j < 4; ++j) sum[j] += h[(best + d + kNeutralBin) % kNeutralBin][j];
+    }
+    if (sum[3] <= 1e-9) return 0;
+    for (int j = 0; j < 3; ++j) rgb[j] = (float)(sum[j] / sum[3]);
+    *peakOut = best;
+    return 1;
+}
+
+// `target`'s colour for the shader (w 1 when known), gathering its maps on the way. The work is
+// done once a frame; the other draws of that frame take its result.
+void SkinTone(ID3D11DeviceContext* c, uint32_t frame, int target, float* out) {
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+    if (!ValidTarget(target)) return;
+    SkinLock& l = g_SkinLock[target];
+    const unsigned serial = g_ModelSerial[target].load(std::memory_order_relaxed);
+    if (serial != l.serial) {
+        UnlockSkin(l);
+        l.serial = serial;
+        l.since = frame;
+    }
+    if (l.lastFrame != frame) {
+        l.lastFrame = frame;
+        ID3D11ShaderResourceView* set[kSkinSet];
+        if (!l.locked) {
+            const int n = PickSkinSet(target, l.since, set, l.n > 0);
+            if (n) {
+                AdoptSkinSet(l, set, n);
+                if (frame - l.since >= kSkinGather) {
+                    l.locked = true;
+                    l.lastPick = frame;
+                    RefreshSigs(c, l);
+                }
+            }
+        } else if (frame - l.lastPick >= kSkinRepick) {
+            l.lastPick = frame;
+            const int n = PickSkinSet(target, l.since, set, l.n > 0);
+            if (n) AdoptSkinSet(l, set, n);
+            RefreshSigs(c, l);
+        }
+        for (MapTone& m : g_MapTone)
+            if (m.pending) ToneHistRead(c, m, frame);
+        if (l.locked) ScheduleHists(c, l, frame);
+        float rgb[3] = {};
+        int peak = -1;
+        const int r = CombineTone(l, rgb, &peak);
+        if (r >= 0) {
+            const bool changed = l.tone[3] < 0.5f || l.peak != (r ? peak : kToneBins) ||
+                                 fabsf(l.tone[0] - rgb[0]) + fabsf(l.tone[1] - rgb[1]) + fabsf(l.tone[2] - rgb[2]) > 0.02f;
+            l.tone[0] = rgb[0];
+            l.tone[1] = rgb[1];
+            l.tone[2] = rgb[2];
+            l.tone[3] = 1.0f;   // known, even when the maps have no colour (then 0: the picked colour stays)
+            l.peak = r ? peak : kToneBins;
+            if (changed && g_Log) {
+                char line[512];
+                _snprintf_s(line, sizeof(line), _TRUNCATE,
+                            "WeaponFX: skin colour of target %d (model %u): %.4f %.4f %.4f (bin %d of %d maps)%s",
+                            target, l.serial, l.tone[0], l.tone[1], l.tone[2], r ? peak : -1, l.n,
+                            r ? "" : " (no colour in its maps)");
+                g_Log(line);
+                // Every map of the set: which one it is, what it was read at, and its three fullest bins.
+                for (int k = 0; k < l.n; ++k) {
+                    int from = -1;
+                    for (const SkinMap& sm : g_SkinMap)
+                        if (sm.srv == l.srv[k]) { from = sm.slot; break; }
+                    const MapTone* m = MapToneFor(l.srv[k], false);
+                    if (!m) continue;
+                    int top[3] = { -1, -1, -1 };
+                    for (int b = 0; b < kToneBins; ++b) {
+                        const float w = m->hist[b][3];
+                        for (int t = 0; t < 3; ++t) {
+                            if (top[t] < 0 || w > m->hist[top[t]][3]) {
+                                for (int u = 2; u > t; --u) top[u] = top[u - 1];
+                                top[t] = b;
+                                break;
+                            }
+                        }
+                    }
+                    char bins[160] = {};
+                    int at = 0;
+                    for (int t = 0; t < 3 && top[t] >= 0; ++t) {
+                        const float* hb = m->hist[top[t]];
+                        const float w = hb[3] > 1e-6f ? hb[3] : 1.0f;
+                        const int put = _snprintf_s(bins + at, sizeof(bins) - at, _TRUNCATE, " | bin %d w %.1f rgb %.3f %.3f %.3f",
+                                                    top[t], hb[3], hb[0] / w, hb[1] / w, hb[2] / w);
+                        if (put < 0) break;
+                        at += put;
+                    }
+                    _snprintf_s(line, sizeof(line), _TRUNCATE,
+                                "WeaponFX:   map %p in t%d: %ux%u mips %u (view %u+%u), minlod %.2f, read at mip %u, passes %d%s",
+                                (void*)l.srv[k], from, m->sig.w, m->sig.h, m->sig.mips, m->sig.most, m->sig.srvMips,
+                                m->sig.minLod, m->mip, m->passes, bins);
+                    g_Log(line);
+                }
+            }
+        }
+    }
+    // TEMPORARY diagnostics (2026-11-26, charm without a colour): why a target has none yet.
+    if (l.tone[3] < 0.5f && g_Log) {
+        static ULONGLONG s_next[kTargets] = {};
+        const ULONGLONG now = GetTickCount64();
+        if (now >= s_next[target]) {
+            s_next[target] = now + 1000;
+            int mapsSeen = 0, mapsSince = 0;
+            for (const SkinMap& sm : g_SkinMap)
+                if (sm.srv && sm.target == target) {
+                    ++mapsSeen;
+                    if ((int32_t)(sm.seen - l.since) >= 0) ++mapsSince;
+                }
+            char line[512];
+            int len = _snprintf_s(line, sizeof(line), _TRUNCATE,
+                                  "WeaponFX: SKINDBG target %d serial %u since %u frame %u locked %d set %d | maps of it %d, since %d |",
+                                  target, l.serial, l.since, frame, (int)l.locked, l.n, mapsSeen, mapsSince);
+            for (int k = 0; k < l.n && len > 0 && len < (int)sizeof(line) - 64; ++k) {
+                const MapTone* m = MapToneFor(l.srv[k], false);
+                len += _snprintf_s(line + len, sizeof(line) - len, _TRUNCATE, " [%p w%u ready%d pend%d pass%d]", (void*)l.srv[k],
+                                   m ? m->sig.w : 0, m ? (int)m->ready : -1, m ? (int)m->pending : -1, m ? m->passes : -1);
+            }
+            g_Log(line);
+        }
+    }
+    for (int k = 0; k < 4; ++k) out[k] = l.tone[k];
+    AcquireSRWLockExclusive(&g_SkinShownLock);
+    SkinShown& sh = g_SkinShown[target];
+    for (int k = 0; k < 3; ++k) sh.rgb[k] = l.tone[k];
+    sh.known = l.tone[3] > 0.5f;
+    sh.serial = l.serial;
+    sh.maps = l.n;
+    ReleaseSRWLockExclusive(&g_SkinShownLock);
+}
+
+void ReleaseSkinMaps() {
+    for (SkinLock& l : g_SkinLock) {
+        UnlockSkin(l);
+        l.serial = ~0u;
+    }
+    for (SkinMap& m : g_SkinMap) {
+        if (m.srv) m.srv->Release();
+        m = SkinMap{};
+    }
+    ToneRelease();
+}
+#else
+bool g_ToneInside = false;   // no skin tone pass in the public build
+#endif
 ID3D11ShaderResourceView* g_DbgSceneSrv = nullptr;
 // The copies the next weapon draw binds (point into the slots, not owning).
 ID3D11Texture2D* g_SceneTex = nullptr;
@@ -599,6 +1390,76 @@ float4 main(PSIn i) : SV_Target {
 }
 )HLSL";
 
+// --- compiled shader cache and background warm-up --------------------------------
+// A weapon swap that needs another shader (Advanced mode: a shader per weapon) used to compile it
+// there and then - from 40 ms to 6 s - and the old weapon's effect stayed on the new weapon until
+// it was done. Compiled shaders are kept by (path, file time); a swap to a cached one is a pointer
+// exchange. The script names the shaders its profiles use (Precompile) and the watcher thread
+// compiles them in the background, outside g_CompileLock, so a swap never waits behind it.
+struct CachedShader {
+    char path[kPathCap];
+    FILETIME time;
+    ID3D11PixelShader* ps;
+    bool scene, depth;
+};
+constexpr int kCacheMax = 48;
+CachedShader g_Cache[kCacheMax] = {};
+int g_CacheN = 0;
+SRWLOCK g_CacheLock = SRWLOCK_INIT;
+
+void NormPath(const char* in, char* out, size_t cap) {
+    size_t i = 0;
+    for (; in[i] && i + 1 < cap; ++i) out[i] = in[i] == '/' ? '\\' : in[i];
+    out[i] = 0;
+}
+
+// The cached PS for the file as it is now, with a reference for the caller; nullptr when absent or out of date.
+ID3D11PixelShader* CacheGet(const char* path, const FILETIME& when, bool* scene, bool* depth) {
+    char key[kPathCap];
+    NormPath(path, key, sizeof(key));
+    ID3D11PixelShader* out = nullptr;
+    AcquireSRWLockShared(&g_CacheLock);
+    for (int i = 0; i < g_CacheN && !out; ++i) {
+        if (_stricmp(g_Cache[i].path, key) != 0 || CompareFileTime(&g_Cache[i].time, &when) != 0) continue;
+        out = g_Cache[i].ps;
+        if (out) out->AddRef();
+        *scene = g_Cache[i].scene;
+        *depth = g_Cache[i].depth;
+    }
+    ReleaseSRWLockShared(&g_CacheLock);
+    return out;
+}
+
+void CachePut(const char* path, const FILETIME& when, ID3D11PixelShader* ps, bool scene, bool depth) {
+    char key[kPathCap];
+    NormPath(path, key, sizeof(key));
+    ps->AddRef();
+    ID3D11PixelShader* old = nullptr;
+    AcquireSRWLockExclusive(&g_CacheLock);
+    int slot = -1;
+    for (int i = 0; i < g_CacheN && slot < 0; ++i)
+        if (_stricmp(g_Cache[i].path, key) == 0) slot = i;
+    if (slot < 0) slot = g_CacheN < kCacheMax ? g_CacheN++ : 0;   // full: the first entry goes
+    old = g_Cache[slot].ps;
+    strcpy_s(g_Cache[slot].path, key);
+    g_Cache[slot].time = when;
+    g_Cache[slot].ps = ps;
+    g_Cache[slot].scene = scene;
+    g_Cache[slot].depth = depth;
+    ReleaseSRWLockExclusive(&g_CacheLock);
+    if (old) old->Release();
+}
+
+void CacheClear() {
+    AcquireSRWLockExclusive(&g_CacheLock);
+    for (int i = 0; i < g_CacheN; ++i) {
+        if (g_Cache[i].ps) g_Cache[i].ps->Release();
+        g_Cache[i] = CachedShader();
+    }
+    g_CacheN = 0;
+    ReleaseSRWLockExclusive(&g_CacheLock);
+}
+
 // Caller holds g_CompileLock exclusively. A failed compile leaves the current
 // shader in place: a typo mid-edit must not blank the weapon.
 bool CompileLocked(int t) {
@@ -619,6 +1480,19 @@ bool CompileLocked(int t) {
         }
         p.pathTime = when;   // a broken save is not retried until the next save
         compileSrc = src;
+        // Compiled before (a swap to a shader the warm-up or an earlier swap built): no compile at all.
+        bool cScene = false, cDepth = false;
+        if (ID3D11PixelShader* cached = CacheGet(p.path, when, &cScene, &cDepth)) {
+            HeapFree(GetProcessHeap(), 0, src);
+            p.usesScene.store(cScene, std::memory_order_release);
+            p.usesDepth.store(cDepth, std::memory_order_release);
+            p.isBuiltin.store(false, std::memory_order_release);
+            Retire(p.ps.exchange(cached, std::memory_order_acq_rel));
+            p.compiles.fetch_add(1, std::memory_order_relaxed);
+            g_Error[t][0] = 0;
+            Logf("WeaponFX: %s - %s from the cache", kTargetName[t], p.path);
+            return true;
+        }
     }
 
     ID3DBlob* code = nullptr;
@@ -642,6 +1516,7 @@ bool CompileLocked(int t) {
     const bool usesScene = !isBuiltin && ShaderReads(code->GetBufferPointer(), code->GetBufferSize(), "g_fxScene");
     const bool usesDepth = !isBuiltin && ShaderReads(code->GetBufferPointer(), code->GetBufferSize(), "g_fxDepth");
     code->Release();
+    if (ps && !isBuiltin) CachePut(p.path, p.pathTime, ps, usesScene, usesDepth);
     if (FAILED(hc) || !ps) {
         p.failures.fetch_add(1, std::memory_order_relaxed);
         Logf("WeaponFX: %s - CreatePixelShader failed (0x%08X)", kTargetName[t], (unsigned)hc);
@@ -658,6 +1533,81 @@ bool CompileLocked(int t) {
     g_Error[t][0] = 0;
     Logf("WeaponFX: %s - %s compiled%s%s", kTargetName[t], p.path, usesScene ? " (reads the scene)" : "",
          usesDepth ? " (reads depth)" : "");
+    return true;
+}
+
+
+// The warm-up queue: shader files the script wants compiled ahead of use.
+constexpr int kPrewarmMax = 32;
+char g_PrewarmQ[kPrewarmMax][kPathCap] = {};
+int g_PrewarmN = 0;
+// Progress of the current batch (PrewarmProgress): files queued since the queue was last idle,
+// files finished of them, and the one compiling now. Under g_PrewarmLock.
+int g_PrewarmTotal = 0, g_PrewarmDone = 0;
+char g_PrewarmNow[kPathCap] = {};
+SRWLOCK g_PrewarmLock = SRWLOCK_INIT;
+
+// Compiles one file into the cache, unless it is there already.
+void PrewarmCompile(const char* path) {
+    char* src = nullptr;
+    DWORD len = 0;
+    FILETIME when = {};
+    if (!ReadSource(path, &src, &len, &when)) return;
+    bool scene = false, depth = false;
+    if (ID3D11PixelShader* have = CacheGet(path, when, &scene, &depth)) {
+        have->Release();
+        HeapFree(GetProcessHeap(), 0, src);
+        return;
+    }
+    ID3DBlob* code = nullptr;
+    ID3DBlob* err = nullptr;
+    FolderInclude includes(path);
+    const HRESULT hr = g_Compile(src, len, path, nullptr, &includes, "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
+    HeapFree(GetProcessHeap(), 0, src);
+    if (err) err->Release();
+    if (FAILED(hr) || !code) {
+        if (code) code->Release();
+        return;   // the real load reports the error
+    }
+    ID3D11PixelShader* ps = nullptr;
+    if (SUCCEEDED(g_Dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &ps)) && ps) {
+        scene = ShaderReads(code->GetBufferPointer(), code->GetBufferSize(), "g_fxScene");
+        depth = ShaderReads(code->GetBufferPointer(), code->GetBufferSize(), "g_fxDepth");
+        CachePut(path, when, ps, scene, depth);
+        ps->Release();
+        Logf("WeaponFX: warmed up %s", path);
+    }
+    code->Release();
+}
+
+// Compiles one queued file into the cache, outside g_CompileLock. True when it did something.
+// At the lowest thread priority: a warm-up is never urgent, and a compile takes a core for up
+// to seconds - at normal priority the game's own threads lost to it (frames dropped while
+// the shaders warmed up after a load).
+bool PrewarmOne() {
+    if (!g_Dev || !g_Compile) return false;
+    char path[kPathCap];
+    AcquireSRWLockExclusive(&g_PrewarmLock);
+    if (g_PrewarmN <= 0) {
+        ReleaseSRWLockExclusive(&g_PrewarmLock);
+        return false;
+    }
+    strcpy_s(path, g_PrewarmQ[0]);
+    for (int i = 1; i < g_PrewarmN; ++i) strcpy_s(g_PrewarmQ[i - 1], g_PrewarmQ[i]);
+    --g_PrewarmN;
+    strcpy_s(g_PrewarmNow, path);
+    ReleaseSRWLockExclusive(&g_PrewarmLock);
+
+    HANDLE self = GetCurrentThread();
+    const int prio = GetThreadPriority(self);
+    SetThreadPriority(self, THREAD_PRIORITY_LOWEST);
+    PrewarmCompile(path);
+    if (prio != THREAD_PRIORITY_ERROR_RETURN) SetThreadPriority(self, prio);
+
+    AcquireSRWLockExclusive(&g_PrewarmLock);
+    ++g_PrewarmDone;
+    g_PrewarmNow[0] = 0;
+    ReleaseSRWLockExclusive(&g_PrewarmLock);
     return true;
 }
 
@@ -948,6 +1898,7 @@ void SkyDraw(ID3D11DeviceContext* c) {
 
 DWORD WINAPI WatchThread(void*) {
     while (WaitForSingleObject(g_Stop, kWatchMs) == WAIT_TIMEOUT) {
+        PrewarmOne();   // one queued shader per round, outside the lock
         AcquireSRWLockExclusive(&g_CompileLock);
         Bury(false);
         MemGuardLocked();
@@ -1866,7 +2817,7 @@ void RollFrame(uint32_t frame) {
     // stayed for good: the weapon's own draws were then taken for the effect's
     // passes (no depth of its own, parts of the gun gone, its insides showing)
     // for as long as any other target had a shader. Forget them while it is off.
-    if (!g_Prog[kWeapon].ps.load(std::memory_order_relaxed)) {
+    if (!g_Prog[kWeapon].ps.load(std::memory_order_relaxed) && !g_Prog[kCharm].ps.load(std::memory_order_relaxed)) {
         g_VmVbCount[0] = g_VmVbCount[1] = 0;
         g_HandVbCount[0] = g_HandVbCount[1] = 0;
     }
@@ -2765,6 +3716,10 @@ void Shutdown() {
     WaitForSingleObject(g_Watcher, INFINITE);
     CloseHandle(g_Watcher); g_Watcher = nullptr;
     CloseHandle(g_Stop); g_Stop = nullptr;
+    CacheClear();
+    g_PrewarmN = 0;
+    g_PrewarmTotal = g_PrewarmDone = 0;
+    g_PrewarmNow[0] = 0;
     for (Program& p : g_Prog) {
         if (ID3D11PixelShader* ps = p.ps.exchange(nullptr)) ps->Release();
         for (auto& t : p.tex)
@@ -2786,6 +3741,9 @@ void Shutdown() {
     ReleaseSlots(g_DepthSlots);
     ReleaseSlots(g_DbgDepthSlots);
     ReleaseSlots(g_DbgSceneSlots);
+#ifndef WFX_PUBLIC
+    ReleaseSkinMaps();
+#endif
     ReleaseSlots(g_AttachSceneSlots);
     ReleaseSlots(g_AttachDepthSlots);
     ClearDeferredAttach();
@@ -2824,6 +3782,49 @@ void Shutdown() {
     if (g_MulBlend) { g_MulBlend->Release(); g_MulBlend = nullptr; }
     g_Dev->Release();
     g_Dev = nullptr;
+}
+
+#ifndef WFX_PUBLIC
+void SetModelSerial(int target, unsigned serial) {
+    if (ValidTarget(target)) g_ModelSerial[target].store(serial, std::memory_order_relaxed);
+}
+
+void SkinCapture(bool on) { g_SkinCapture.store(on, std::memory_order_relaxed); }
+
+bool SkinToneOf(int target, float* rgb, unsigned* serial, int* maps) {
+    if (!ValidTarget(target)) return false;
+    AcquireSRWLockShared(&g_SkinShownLock);
+    const SkinShown sh = g_SkinShown[target];
+    ReleaseSRWLockShared(&g_SkinShownLock);
+    if (rgb) for (int k = 0; k < 3; ++k) rgb[k] = sh.rgb[k];
+    if (serial) *serial = sh.serial;
+    if (maps) *maps = sh.maps;
+    return sh.known;
+}
+#endif
+
+void Precompile(const char* path) {
+    if (!path || !*path || strlen(path) >= kPathCap || strncmp(path, "builtin:", 8) == 0) return;
+    AcquireSRWLockExclusive(&g_PrewarmLock);
+    bool dup = false;
+    for (int i = 0; i < g_PrewarmN && !dup; ++i) dup = _stricmp(g_PrewarmQ[i], path) == 0;
+    if (!dup && g_PrewarmN < kPrewarmMax) {
+        // A new batch when the last one is over: the progress counts from zero again.
+        if (g_PrewarmN == 0 && g_PrewarmDone >= g_PrewarmTotal) g_PrewarmTotal = g_PrewarmDone = 0;
+        strcpy_s(g_PrewarmQ[g_PrewarmN++], path);
+        ++g_PrewarmTotal;
+    }
+    ReleaseSRWLockExclusive(&g_PrewarmLock);
+}
+
+int PrewarmProgress(int* done, int* total, char* name, unsigned cap) {
+    AcquireSRWLockShared(&g_PrewarmLock);
+    const int d = g_PrewarmDone, t = g_PrewarmTotal;
+    if (name && cap) strncpy_s(name, cap, g_PrewarmNow, _TRUNCATE);
+    ReleaseSRWLockShared(&g_PrewarmLock);
+    if (done) *done = d;
+    if (total) *total = t;
+    return t > d ? t - d : 0;
 }
 
 bool Load(int target, const char* path) {
@@ -2975,7 +3976,7 @@ bool DbgMiss(uint32_t frame) {
 bool DepthTested(ID3D11DeviceContext* c) { return (DsBits(c) & kDsTest) != 0; }
 
 bool BeforeDraw(ID3D11DeviceContext* c, int target, uint64_t key) {
-    if (g_SkyInside) return false;   // our own sky draw
+    if (g_SkyInside || g_ToneInside) return false;   // our own draws (the sky, the skin tone)
     if (!AnyActive()) return false;
     if (!AnyScene() && !AnyDepth() && !g_VmDepthOn.load(std::memory_order_relaxed)) return false;
     if (target == kAttach) {
@@ -3123,7 +4124,8 @@ bool BeforeDraw(ID3D11DeviceContext* c, int target, uint64_t key) {
         // (VB0 + IndexCount/StartIndex/BaseVertex), so an unmarked pass of that
         // same mesh (its depth prepass) is matched without colliding with the
         // unmarked base skin pass of an overlay-mode character target.
-        if (target == kWeapon && key && g_CopiedRun >= 0 && g_Run >= g_CopiedRun && (g_VmRuns >> (g_Run - g_CopiedRun) & 1)) {
+        // The charm's meshes too: its own engine passes are the weapon's kind (same shader).
+        if ((target == kWeapon || target == kCharm) && key && g_CopiedRun >= 0 && g_Run >= g_CopiedRun && (g_VmRuns >> (g_Run - g_CopiedRun) & 1)) {
             const void* vb = BoundVb0(c);
             int& n = g_VmVbCount[g_VmVbCur];
             if (vb && n < kMaxVmVbs && !InSet(g_VmVb[g_VmVbCur], n, vb, key)) g_VmVb[g_VmVbCur][n++] = { vb, key };
@@ -3360,6 +4362,13 @@ bool Begin(ID3D11DeviceContext* c, int target, Bound& saved) {
     }
     for (int i = 0; i < kParams; ++i)
         for (int j = 0; j < 4; ++j) k.param[i][j] = prog.param[i][j].load(std::memory_order_relaxed);
+#ifndef WFX_PUBLIC
+    if (target != kAttach && g_SkinCapture.load(std::memory_order_relaxed)) {
+        LinkSkinMap(g_CurMesh, target);
+        float tone[4];
+        SkinTone(c, g_Frame.load(std::memory_order_relaxed), target, tone);
+    }
+#endif
     ID3D11ShaderResourceView* frameView = prog.frames.load(std::memory_order_acquire);
     const uint32_t frameCount = prog.frameCount.load(std::memory_order_acquire);
     if (frameView && frameCount) {
@@ -3494,7 +4503,7 @@ bool DrawInner(ID3D11DeviceContext* c, int target, IssueFn issue, void* ctx, uin
 
 bool Draw(ID3D11DeviceContext* c, int target, IssueFn issue, void* ctx, uint64_t key,
           const DrawIndexedArgs* diArgs) {
-    if (g_SkyInside) { issue(ctx); return false; }
+    if (g_SkyInside || g_ToneInside) { issue(ctx); return false; }
     if (!ValidTarget(target) || !g_Prog[target].ps.load(std::memory_order_relaxed) || c != g_TrackCtx)
         return DrawInner(c, target, issue, ctx, key, diArgs);
     const uint32_t frame = g_Frame.load(std::memory_order_relaxed);
@@ -3515,6 +4524,18 @@ std::atomic<bool> g_ThirdPerson{false};   // SetThirdPerson
 
 bool DrawInner(ID3D11DeviceContext* c, int target, IssueFn issue, void* ctx, uint64_t key,
                const DrawIndexedArgs* diArgs) {
+#ifndef WFX_PUBLIC
+    g_CurMesh = g_SkinCapture.load(std::memory_order_relaxed) ? MeshKey(BoundVb0(c), diArgs) : 0;
+    // The engine's own draw of a mesh we overlay (the weapon's, the gloves', the hands'): its colour
+    // map, for that target's skin colour. Before any path below: not all of them take the same one.
+    // Only in the viewmodel run: a world draw that happens to share a key never gives the colour.
+    if (g_CurMesh && !ValidTarget(target) && HasColorTarget(c) && InVmRun(g_Frame.load(std::memory_order_relaxed))) {
+        const int owner = OverlayTargetOf(g_CurMesh);
+        if (owner >= 0) NoteSkinMap(c, g_CurMesh, g_Frame.load(std::memory_order_relaxed), owner);
+    }
+#else
+    (void)diArgs;
+#endif
     // A marked draw whose target has no shader (the gloves marked while their
     // shader failed to load) is issued as the engine's own, not with ours.
     bool weapon = ValidTarget(target) && g_Prog[target].ps.load(std::memory_order_relaxed);
@@ -3699,6 +4720,16 @@ bool DrawInner(ID3D11DeviceContext* c, int target, IssueFn issue, void* ctx, uin
         c->OMSetDepthStencilState(g_DsPre, 0);
         IssueDepthOnly(c, issue, ctx);
         g_VmDepthPre.fetch_add(1, std::memory_order_relaxed);
+        // The gloves, hands or sleeves under our shader also into the MAIN depth, as the
+        // engine's own draw of them would: the weapon's own passes (an overlay weapon, or
+        // none under an effect) are drawn in the main depth, and with these only in ours
+        // the whole grip came out over the gloves' fingers (2026-11-26, Glock with edge
+        // glow, gloves with galaxy). Not the weapon or its charm: their depth only ever goes
+        // into ours (see weaponPass - the P2000's grip).
+        if (g_VmDsv && (target == kGloves || target == kHands || target == kSleeves)) {
+            c->OMSetRenderTargets(0, nullptr, mainDsv);
+            IssueDepthOnly(c, issue, ctx);
+        }
         c->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtv, targetDsv);
     } else {
         c->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtv, mainDsv);
@@ -3729,7 +4760,12 @@ bool DrawInner(ID3D11DeviceContext* c, int target, IssueFn issue, void* ctx, uin
         if (savedRs) savedRs->Release();
     } else {
         on = weapon && Begin(c, target, fx);
-        const bool quiet = weaponPass && writes && AnyScene();
+        // Only when the weapon's own effect reads the scene (see the comment on weaponPass):
+        // with any target counted, a see-through shader on the hands took the depth from the
+        // weapon's own passes, and an overlay weapon (drawn by those passes) turned inside out.
+        const Program& wp = g_Prog[kWeapon];
+        const bool quiet = weaponPass && writes && wp.ps.load(std::memory_order_relaxed) &&
+                           wp.usesScene.load(std::memory_order_relaxed);
         c->OMSetDepthStencilState(on || quiet ? g_DsFx : ds, on || quiet ? 0 : ref);
         issue(ctx);
         End(c, fx);

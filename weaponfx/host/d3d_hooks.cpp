@@ -149,8 +149,10 @@ using WeaponFx::kTargets;
 
 // Per target, the marker texture's two views (linear, sRGB).
 std::atomic<ID3D11ShaderResourceView*> g_MarkerA[kTargets] = {}, g_MarkerB[kTargets] = {};
-// Second texture's views for kAttach (g_tColor2), paired with g_MarkerA/B[kAttach] (g_tColor).
-std::atomic<ID3D11ShaderResourceView*> g_Attach2A{nullptr}, g_Attach2B{nullptr};
+// Second texture's views (g_tColor2) of the targets whose marker pairs two distinct textures
+// (kAttach, kCharm), paired with g_MarkerA/B[t] (g_tColor). Null for the others.
+std::atomic<ID3D11ShaderResourceView*> g_Marker2A[kTargets] = {}, g_Marker2B[kTargets] = {};
+bool PairedTarget(int t) { return t == WeaponFx::kAttach || t == WeaponFx::kCharm; }
 std::atomic<unsigned> g_Draws{0}, g_Marked{0}, g_MarkedGloves{0};
 
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
@@ -205,6 +207,12 @@ constexpr unsigned kFullScanEvery = 256;
 unsigned g_MarkerSpan = 0;
 uintptr_t g_SpanFor = 0;   // the markers the span was learnt for (their views mixed), compared only
 unsigned g_ScanTick = 0;
+// The marker material's pixel shader, learnt from the first marked draw. A draw that only
+// inherited the marker's views (D3D11 slots stay bound; a glove or a scope drawn right after the
+// weapon) has another shader and is not taken as the weapon. Learnt again whenever the markers
+// change: once learnt off such a stale draw, it rejected the weapon itself until the game was
+// restarted. Render thread only.
+ID3D11PixelShader* g_MarkerPs = nullptr;
 
 // Whose marker the bound views carry: a WeaponFx::Target, or kNone.
 int MarkerBound(ID3D11DeviceContext* c, UINT indexCount) {
@@ -218,12 +226,16 @@ int MarkerBound(ID3D11DeviceContext* c, UINT indexCount) {
         mix = mix * 31 + (uintptr_t)a[t] * 7 + (uintptr_t)b[t];
         any = any || a[t] || b[t];
     }
-    ID3D11ShaderResourceView* const a2 = g_Attach2A.load(std::memory_order_relaxed);
-    ID3D11ShaderResourceView* const b2 = g_Attach2B.load(std::memory_order_relaxed);
-    mix = mix * 31 + (uintptr_t)a2 * 7 + (uintptr_t)b2;
-    any = any || a2 || b2;
+    ID3D11ShaderResourceView* a2[kTargets];
+    ID3D11ShaderResourceView* b2[kTargets];
+    for (int t = 0; t < kTargets; ++t) {
+        a2[t] = g_Marker2A[t].load(std::memory_order_relaxed);
+        b2[t] = g_Marker2B[t].load(std::memory_order_relaxed);
+        mix = mix * 31 + (uintptr_t)a2[t] * 7 + (uintptr_t)b2[t];
+        any = any || a2[t] || b2[t];
+    }
     if (!any) return WeaponFx::kNone;
-    if (g_SpanFor != mix) { g_SpanFor = mix; g_MarkerSpan = 0; }
+    if (g_SpanFor != mix) { g_SpanFor = mix; g_MarkerSpan = 0; g_MarkerPs = nullptr; }
     UINT lo = 0, cnt = 16;
     if (g_MarkerSpan && ++g_ScanTick % kFullScanEvery) {
         unsigned long first = 0, last = 0;
@@ -235,12 +247,13 @@ int MarkerBound(ID3D11DeviceContext* c, UINT indexCount) {
     ID3D11ShaderResourceView* srv[16] = {};
     c->PSGetShaderResources(lo, cnt, srv);
     unsigned masks[kTargets] = {};
-    unsigned maskAttach2 = 0;
+    unsigned masks2[kTargets] = {};
     for (unsigned k = 0; k < cnt; ++k) {
         if (srv[k]) {
-            for (int t = 0; t < kTargets; ++t)
+            for (int t = 0; t < kTargets; ++t) {
                 if (srv[k] == a[t] || srv[k] == b[t]) masks[t] |= 1u << (lo + k);
-            if (srv[k] == a2 || srv[k] == b2) maskAttach2 |= 1u << (lo + k);
+                if (srv[k] && (srv[k] == a2[t] || srv[k] == b2[t])) masks2[t] |= 1u << (lo + k);
+            }
         }
         if (srv[k]) srv[k]->Release();
     }
@@ -250,13 +263,12 @@ int MarkerBound(ID3D11DeviceContext* c, UINT indexCount) {
     // maskAttach2 each have a bit in a different slot), so attachments never collide with
     // kWeapon even during a 1st<->3rd person transition.
     int who = WeaponFx::kNone;
-    static ID3D11PixelShader* s_markerPs = nullptr;
     for (int t = 0; t < kTargets; ++t) {
         unsigned mask = masks[t];
         bool matched = false;
-        if (t == WeaponFx::kAttach) {
-            mask = masks[t] | maskAttach2;
-            matched = masks[t] != 0 && maskAttach2 != 0 && (mask & (mask - 1)) != 0;
+        if (PairedTarget(t)) {
+            mask = masks[t] | masks2[t];
+            matched = masks[t] != 0 && masks2[t] != 0 && (mask & (mask - 1)) != 0;
         } else {
             matched = (mask & (mask - 1)) != 0;
         }
@@ -268,8 +280,11 @@ int MarkerBound(ID3D11DeviceContext* c, UINT indexCount) {
             c->PSGetShader(&ps, nullptr, nullptr);
             if (ps) ps->Release();
             if (!ps) { NotePair(c, mask, indexCount, true); continue; }
-            if (!s_markerPs) s_markerPs = ps;
-            if (ps != s_markerPs) {
+            if (!g_MarkerPs) {
+                g_MarkerPs = ps;
+                Log("d3d: marker pixel shader %p (learnt on target %d)", (void*)ps, t);
+            }
+            if (ps != g_MarkerPs) {
                 NotePair(c, mask, indexCount, true);
                 ID3D11ShaderResourceView* nullSrv = nullptr;
                 for (UINT slot = 0; slot < 16; ++slot)
@@ -602,14 +617,17 @@ void SetMarkerViews(int target, ID3D11ShaderResourceView* a, ID3D11ShaderResourc
     g_MarkerB[target].store(b, std::memory_order_relaxed);
 }
 
-void SetAttachMarkerViews2(ID3D11ShaderResourceView* a, ID3D11ShaderResourceView* b) {
-    g_Attach2A.store(a, std::memory_order_relaxed);
-    g_Attach2B.store(b, std::memory_order_relaxed);
+void SetMarkerViews2(int target, ID3D11ShaderResourceView* a, ID3D11ShaderResourceView* b) {
+    if (target < 0 || target >= kTargets) return;
+    g_Marker2A[target].store(a, std::memory_order_relaxed);
+    g_Marker2B[target].store(b, std::memory_order_relaxed);
 }
 
 void ClearMarkerViews() {
-    for (int t = 0; t < kTargets; ++t) SetMarkerViews(t, nullptr, nullptr);
-    SetAttachMarkerViews2(nullptr, nullptr);
+    for (int t = 0; t < kTargets; ++t) {
+        SetMarkerViews(t, nullptr, nullptr);
+        SetMarkerViews2(t, nullptr, nullptr);
+    }
 }
 
 bool Hooked() {
