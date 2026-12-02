@@ -4163,8 +4163,11 @@ bool BeforeDraw(ID3D11DeviceContext* c, int target, uint64_t key) {
     // Only before the viewmodel starts (g_CopiedRun < 0): inside the viewmodel
     // runs the game also issues depth-only draws for the hands/gloves, and
     // dropping them here left the gloves without depth.
+    // Not in third person: the world model of the weapon is the same mesh, and dropping its prepass for
+    // the ~30 frames until the targets were learnt again drew its chams wrong (Wireframe solid, Glow
+    // behind the body) right after the switch from first person (2026-12-02).
     const int used = g_VmVbCur ^ 1;
-    if (g_CopiedRun >= 0 || !g_VmVbCount[used] || !g_MainDsv) return false;
+    if (g_CopiedRun >= 0 || !g_VmVbCount[used] || !g_MainDsv || InAttachmentPass()) return false;
     if (!InSet(g_VmVb[used], g_VmVbCount[used], BoundVb0(c), key)) return false;
     if (HasColorTarget(c) || BoundDsvResource(c) != g_MainDsv) return false;
     g_PrepassSkips.fetch_add(1, std::memory_order_relaxed);
