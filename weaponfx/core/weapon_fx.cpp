@@ -3209,6 +3209,41 @@ void IssueDepthOnly(ID3D11DeviceContext* c, IssueFn issue, void* ctx) {
     if (ps) ps->Release();
 }
 
+// The depth of the weapon's own skin pass (overlay mode), laid into our depth before any of our
+// glow is drawn. A weapon can come in several parts (the R8's frame and its cylinder), each drawn as
+// skin, then glow: what a part hides of the one before is painted over by its skin. But the parts are
+// recorded on separate threads, and in 5 to 15% of the frames both skins come first and the glows
+// after - the glow of the R8's rounds then shone through the cylinder for that frame (2026-12-29).
+// Pushed back a hair: the skin's vertex shader and the marker's need not land on the same depth, and
+// with the skin's in front our pass failed LESS_EQUAL on its own surface (2026-10-15, the P2000's
+// grip). Only a hair: the viewmodel's depth range is 0..0.1, a bias of 2000 let the rounds through
+// again. The skin keeps its pixel shader, which may clip.
+void PrimeSkinDepth(ID3D11DeviceContext* c, IssueFn issue, void* ctx) {
+    ID3D11RasterizerState* rs = nullptr;
+    c->RSGetState(&rs);
+    D3D11_RASTERIZER_DESC rd = {};
+    if (rs) {
+        rs->GetDesc(&rd);
+    } else {
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_BACK;
+        rd.DepthClipEnable = TRUE;
+    }
+    rd.DepthBias = 16;
+    rd.DepthBiasClamp = 0.0f;
+    rd.SlopeScaledDepthBias = 1.0f;
+    ID3D11RasterizerState* pushed = nullptr;   // d3d11 hands back the same object for the same description
+    if (SUCCEEDED(g_Dev->CreateRasterizerState(&rd, &pushed)) && pushed) {
+        c->OMSetRenderTargets(0, nullptr, g_VmDsv);
+        c->OMSetDepthStencilState(g_DsPre, 0);
+        c->RSSetState(pushed);
+        issue(ctx);
+        c->RSSetState(rs);
+        pushed->Release();
+    }
+    if (rs) rs->Release();
+}
+
 // A weapon draw outside the viewmodel run this frame (the start was not found)
 // with an opaque effect: the marker material has no depth test, so without
 // this its far side lands on top of its near side - the weapon "turns inside
@@ -4717,6 +4752,9 @@ bool DrawInner(ID3D11DeviceContext* c, int target, IssueFn issue, void* ctx, uin
         g_VmDepthDraws.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    if (weaponPass && g_VmDsv && g_Prog[kWeapon].ps.load(std::memory_order_relaxed) &&
+        !g_Prog[kWeapon].usesScene.load(std::memory_order_relaxed))
+        PrimeSkinDepth(c, issue, ctx);   // the targets and the depth state are set again below
     if (selfDepth && !noPre) {
         ID3D11DepthStencilView* targetDsv = g_VmDsv ? g_VmDsv : mainDsv;
         c->OMSetRenderTargets(0, nullptr, targetDsv);
